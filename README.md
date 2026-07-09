@@ -10,7 +10,6 @@ Centralizing external feed publishing
 Keeping gateway automation separate from normal user accounts
 Running TAK-related integrations from a headless Linux server
 Supporting mobile or self-hosted TAK deployments
----
 Direct EUD Feed
 TAK Gateway includes a Direct EUD Feed so ATAK clients can receive CoT data directly from the gateway.
 Useful for:
@@ -18,7 +17,6 @@ Sending gateway-generated CoT directly to ATAK devices
 Supporting deployments where some feeds should bypass the TAK server
 Providing a direct distribution path for selected data
 Supporting replay playback to connected EUDs
----
 External Sources
 TAK Gateway can ingest and publish external situational awareness sources as TAK CoT.
 Supported source categories include:
@@ -35,7 +33,6 @@ Adding live hazard and awareness data to ATAK
 Publishing weather, fire, earthquake, aircraft, and vessel data
 Supporting mobile-area monitoring based on configured range
 Separating source behavior by output path
----
 AIS Vessel Tracking
 TAK Gateway supports AIS vessel publishing with configurable vessel filtering.
 Useful for:
@@ -43,7 +40,6 @@ Displaying maritime traffic in TAK clients
 Filtering vessel types by category
 Reducing map clutter
 Supporting coastal, harbor, river, and maritime monitoring use cases
----
 ADS-B Aircraft Publishing
 TAK Gateway supports ADS-B aircraft publishing using supported aircraft data feeds.
 Useful for:
@@ -51,7 +47,6 @@ Displaying aircraft on ATAK clients
 Monitoring aircraft near a configured center/range
 Supporting tactical, quiet, military, helicopter, or watchlist-focused profiles
 Reducing unnecessary aircraft clutter on the map
----
 Replay Mode
 TAK Gateway includes Replay Mode for recording and replaying gateway CoT traffic.
 Replay Mode supports:
@@ -70,21 +65,18 @@ Replaying gateway-generated TAK data to ATAK clients
 Training and after-action review workflows
 Testing feed behavior without waiting for new live events
 Preserving recent situational awareness history
----
 TAK Basemap Package Tools
 TAK Gateway includes tools for preparing and distributing TAK basemap packages.
 Useful for:
-Distribute ATAK-compatible basemap packages
+Distributing ATAK-compatible basemap packages
 Managing built-in and custom basemap sources
 Supporting offline or field map workflows
----
 Meshtastic Support
 TAK Gateway includes optional Meshtastic integration support.
 Useful for:
 Bridging selected TAK-related communication or data workflows with Meshtastic
 Supporting field communications where mesh radios are part of the deployment
 Keeping Meshtastic integration configurable from the gateway
----
 Secure Web GUI Access
 TAK Gateway includes a secure browser-based setup interface for configuration and management.
 Security model:
@@ -98,7 +90,6 @@ Managing the gateway from another computer, phone, or tablet
 Avoiding the need for a desktop environment on the server
 Restricting access to authorized operators
 Keeping setup and runtime configuration manageable on headless Linux systems
----
 Headless Linux Deployment
 TAK Gateway is designed to run on Linux without a desktop environment.
 Useful for:
