@@ -1,0 +1,28 @@
+[Unit]
+Description=TAK Gateway OTS/Direct ADS-B Fallback Manager
+After=network-online.target tak-input-gateway.service tak-direct-feed.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/env python3 /opt/tak-gateway/app/tak_fallback_manager.py
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/tak-gateway /var/log/tak-gateway /etc/tak-gateway
+[Install]
+WantedBy=multi-user.target

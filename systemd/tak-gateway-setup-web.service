@@ -1,0 +1,31 @@
+[Unit]
+Description=TAK Gateway Headless Setup Web UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=TAK_GATEWAY_SETUP_BIND=0.0.0.0
+Environment=TAK_GATEWAY_SETUP_PORT=8090
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/env python3 /opt/tak-gateway/app/tak_gateway_setup_web.py
+Restart=on-failure
+RestartSec=2
+
+# Setup mode writes Gateway and nginx configuration while retaining read-only
+# access to operator SSH keys used for remote enrollment.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/etc/tak-gateway /etc/nginx /var/lib/tak-gateway /var/log/tak-gateway /run/tak-gateway
+[Install]
+WantedBy=multi-user.target

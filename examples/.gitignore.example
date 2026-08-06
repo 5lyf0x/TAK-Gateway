@@ -1,0 +1,21 @@
+# Recommended ignores for a public TAK Gateway repository.
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.csr
+*.jks
+*.keystore
+*.truststore
+.env
+*.env.local
+config/local/*
+runtime/*
+logs/*
+cache/*
+uploads/*
+certs/*
+*.sqlite
+*.db
+support-bundles/*

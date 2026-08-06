@@ -1,0 +1,36 @@
+# Python/cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local/generated config
+.env
+*.env
+/etc/
+/var/
+
+# Secrets and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.csr
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+
+# Logs, backups, runtime state
+*.log
+logs/
+backups/
+support-bundles/
+*.sqlite
+*.db
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

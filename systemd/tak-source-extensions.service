@@ -1,0 +1,28 @@
+[Unit]
+Description=TAK Gateway Declarative Source Extension Runtime
+After=network-online.target tak-direct-feed.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/env python3 /opt/tak-gateway/app/tak_gateway_source_extensions.py
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/etc/tak-gateway/source-extensions /var/lib/tak-gateway /var/log/tak-gateway /run/tak-gateway
+
+[Install]
+WantedBy=multi-user.target
