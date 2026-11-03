@@ -1,0 +1,8 @@
+name: TAK Gateway i210 source sync
+on:
+  workflow_dispatch:
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Source sync is staged, not yet activated'
