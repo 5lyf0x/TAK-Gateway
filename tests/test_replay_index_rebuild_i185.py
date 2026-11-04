@@ -40,6 +40,8 @@ def reset_index(root: Path) -> tuple[Path, Path]:
     replay._replay_period_index_schema_ready = False
     replay._replay_period_index_validation.clear()
     replay._replay_period_index_threads.clear()
+    replay._replay_search_index_threads.clear()
+    replay._replay_state_checkpoint_threads.clear()
     replay._chunk_index_cache.clear()
     return db, lock
 
@@ -54,6 +56,20 @@ def wait_for_rebuild(base: Path, timeout: float = 15.0) -> dict:
         time.sleep(0.03)
     raise AssertionError(f"Replay index rebuild did not finish: {last}")
 
+
+
+
+def wait_for_maintenance(base: Path, timeout: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last = {}
+    while time.monotonic() < deadline:
+        last = replay.replay_maintenance_status(base)
+        search_running = bool((last.get("search_index") or {}).get("running"))
+        state_running = bool((last.get("state_checkpoints") or {}).get("running"))
+        if not search_running and not state_running:
+            return last
+        time.sleep(0.03)
+    raise AssertionError(f"Replay supplemental maintenance did not finish: {last}")
 
 def test_incomplete_index_is_repaired_atomically_and_second_request_is_not_queued() -> None:
     with tempfile.TemporaryDirectory(prefix="takgw-i185-replay-repair-") as td:
@@ -122,6 +138,7 @@ def test_incomplete_index_is_repaired_atomically_and_second_request_is_not_queue
 
             release_scan.set()
             finished = wait_for_rebuild(base)
+            wait_for_maintenance(base)
         finally:
             release_scan.set()
             replay._scan_replay_chunk_for_index = original_scan

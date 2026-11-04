@@ -11,6 +11,9 @@ import datetime as dt
 import email
 import html
 import hashlib
+import io
+import zipfile
+import ipaddress
 import json
 import mimetypes
 import re
@@ -65,10 +68,10 @@ from tak_gateway_replay import (
     status_summary as replay_status_summary, start_replay_window, stop_playback,
     pause_playback as replay_pause_playback, resume_playback as replay_resume_playback, back_playback as replay_back_playback,
     seek_playback as replay_seek_playback,
-    clear_storage as replay_clear_storage, delete_replay_period as replay_delete_period,
+    clear_storage as replay_clear_storage, delete_replay_period as replay_delete_period, delete_replay_periods as replay_delete_periods,
     parse_time_input as replay_parse_time_input,
-    replay_api_periods, replay_controller_recordings, invalidate_controller_recordings_cache, replay_api_manifest, replay_api_chunk_bytes, replay_api_events,
-    ensure_replay_period_index, replay_period_index_status, start_replay_period_index_rebuild,
+    replay_api_periods, replay_controller_recordings, invalidate_controller_recordings_cache, replay_api_manifest, replay_api_chunk_bytes, replay_api_events, replay_api_search, replay_api_state,
+    ensure_replay_period_index, replay_period_index_status, replay_maintenance_status, start_replay_period_index_rebuild,
     default_recording_name, normalize_recording_name, set_recording_enabled, recording_session_status, update_active_recording_name, rename_replay_period, merge_replay_periods,
 )
 
@@ -84,6 +87,11 @@ from tak_gateway_auth import (
     controller_client_authorized as auth_controller_client_authorized,
     tak_map_client_authorized as auth_tak_map_client_authorized,
     list_tak_map_client_certs as auth_list_tak_map_client_certs,
+    security_policy as auth_security_policy, save_security_policy as auth_save_security_policy,
+    create_tak_rig_client_cert as auth_create_tak_rig_client_cert,
+    tak_rig_client_authorized as auth_tak_rig_client_authorized,
+    list_managed_client_certs as auth_list_managed_client_certs,
+    revoke_managed_client_cert as auth_revoke_managed_client_cert,
 )
 
 from tak_gateway_source_extensions import (
@@ -138,7 +146,64 @@ PORT = int(os.environ.get("TAK_GATEWAY_SETUP_PORT", "8090"))
 SETUP_FRONTEND = os.environ.get("TAK_GATEWAY_SETUP_FRONTEND", "nginx").strip().lower()
 AUTH_SESSIONS = {}
 WEB_SESSION_TIMEOUT_SECONDS = 60 * 60
+# Client-certificate-free portal access must not allow unlimited PAM guessing.
+LOGIN_FAILURE_WINDOW_SECONDS = 5 * 60
+LOGIN_MAX_FAILURES = 10
+LOGIN_FAILURES: dict[str, list[float]] = {}
+LOGIN_FAILURES_LOCK = threading.RLock()
+
+
+def login_attempt_limited(client_ip: str) -> bool:
+    now = time.time()
+    with LOGIN_FAILURES_LOCK:
+        recent = [t for t in LOGIN_FAILURES.get(client_ip, []) if now - t < LOGIN_FAILURE_WINDOW_SECONDS]
+        if recent:
+            LOGIN_FAILURES[client_ip] = recent
+        else:
+            LOGIN_FAILURES.pop(client_ip, None)
+        return len(recent) >= LOGIN_MAX_FAILURES
+
+
+def record_login_result(client_ip: str, ok: bool) -> None:
+    with LOGIN_FAILURES_LOCK:
+        if ok:
+            LOGIN_FAILURES.pop(client_ip, None)
+        else:
+            LOGIN_FAILURES.setdefault(client_ip, []).append(time.time())
+
 REPLAY_WORKER_LOCK = threading.RLock()
+
+# Certificate-free receiving is restricted to private, on-link or overlay-VPN
+# networks. Do not use ipaddress.is_private: it includes non-routable ranges
+# that are not necessarily trusted LANs. Public clients retain mTLS access.
+GATEWAY_DATA_READ_PATHS = frozenset({
+    "/api/external-sources/v1/health",
+    "/api/external-sources/v1/capabilities",
+    "/api/external-sources/v1/snapshot",
+})
+GATEWAY_DATA_TRUSTED_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "127.0.0.0/8", "::1/128",
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "169.254.0.0/16", "fe80::/10", "fc00::/7",
+    "100.64.0.0/10",  # Tailscale/overlay VPN addresses
+))
+GATEWAY_DATA_ACCESS_ENV = ETC_DIR / "gateway-data-access.env"
+
+
+def gateway_data_lan_read_enabled() -> bool:
+    raw = parse_env(GATEWAY_DATA_ACCESS_ENV).get("TAKGW_GATEWAY_DATA_LAN_READ_ENABLE", "true")
+    return str(raw).strip().lower() in ("true", "1", "on", "yes")
+
+
+def gateway_data_trusted_address(raw: str) -> bool:
+    try:
+        address = ipaddress.ip_address(str(raw or "").strip())
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        return any(address in cidr for cidr in GATEWAY_DATA_TRUSTED_NETWORKS)
+    except ValueError:
+        return False
+
 
 def _validate_public_basemaps(gateway_url: str) -> Dict[str, Any]:
     """Validate the no-client-certificate catalog/XML path after activation."""
@@ -146,7 +211,7 @@ def _validate_public_basemaps(gateway_url: str) -> Dict[str, Any]:
     if not base.startswith("https://"):
         raise RuntimeError("Public basemap validation requires an HTTPS Gateway URL.")
     context = ssl.create_default_context(cafile=str(AUTH_CA_CERT))
-    request = urllib_request.Request(base + "/basemaps/catalog", headers={"Accept": "application/json", "User-Agent": "TAK-Gateway-Enrollment-Validator/i192"})
+    request = urllib_request.Request(base + "/basemaps/catalog", headers={"Accept": "application/json", "User-Agent": "TAK-Gateway-Enrollment-Validator/i194"})
     with urllib_request.urlopen(request, context=context, timeout=20) as response:
         catalog = json.loads(response.read(2_000_000).decode("utf-8", errors="replace"))
     rows = catalog.get("basemaps") if isinstance(catalog, dict) else None
@@ -155,7 +220,7 @@ def _validate_public_basemaps(gateway_url: str) -> Dict[str, Any]:
     xml_url = next((str(row.get("xml_url") or "") for row in rows if isinstance(row, dict) and row.get("xml_url")), "")
     if not xml_url:
         raise RuntimeError("Public basemap catalog did not include an XML URL.")
-    request = urllib_request.Request(xml_url, headers={"Accept": "application/xml,text/xml", "User-Agent": "TAK-Gateway-Enrollment-Validator/i192"})
+    request = urllib_request.Request(xml_url, headers={"Accept": "application/xml,text/xml", "User-Agent": "TAK-Gateway-Enrollment-Validator/i194"})
     with urllib_request.urlopen(request, context=context, timeout=20) as response:
         body = response.read(1_000_000)
     if b"<customMapSource" not in body:
@@ -756,6 +821,14 @@ def direct_status_html(direct: dict) -> str:
     listening = port_listening(port)
     js = read_json_file(STATE_DIR / "direct-feed-status.json", {}) or {}
     clients = js.get("client_count", 0)
+    pli_relay_enabled = direct.get("DIRECT_FEED_EUD_PLI_RELAY_ENABLE", "true").lower() == "true"
+    pli_failover_enabled = direct.get("DIRECT_FEED_EUD_PLI_FAILOVER_ENABLE", "true").lower() == "true"
+    pli_failover_mode = js.get("eud_pli_failover_mode", "Direct Feed Fallback")
+    ots_observer_state = js.get("ots_observer_state", "unknown")
+    ots_euds = js.get("ots_observer_eud_count", 0)
+    pli_suppressed = js.get("eud_pli_ots_duplicate_suppressed_count", 0)
+    pli_cached = js.get("eud_pli_cache_count", 0)
+    pli_relayed = js.get("eud_pli_relay_count", 0)
     if enabled and installed and running and listening:
         state, label = "complete", "Complete"
         msg = f"Direct EUD Feed is running and listening on port {port}. Connected EUD clients: {clients}."
@@ -777,11 +850,69 @@ def direct_status_html(direct: dict) -> str:
     err = js.get("last_error")
     if err:
         msg += f" Last error: {err}"
+    def runtime_badge(value: str, *, mode: bool = False) -> str:
+        text = str(value or "")
+        normalized = text.strip().lower()
+        if mode:
+            if normalized == "transition":
+                css_class = "runtime-value-warn"
+            elif normalized in ("disabled", "disconnected", "failed", "error"):
+                css_class = "runtime-value-off"
+            else:
+                css_class = "runtime-value-mode"
+        elif normalized in ("yes", "enabled", "connected"):
+            css_class = "runtime-value-ok"
+        elif normalized in ("connecting", "reconnecting", "transition", "unknown"):
+            css_class = "runtime-value-warn"
+        else:
+            css_class = "runtime-value-off"
+        return f'<span class="{css_class}">{e(text)}</span>'
+
+    installed_badge = runtime_badge("Yes" if installed else "No")
+    running_badge = runtime_badge("Yes" if running else "No")
+    listening_badge = runtime_badge("Yes" if listening else "No")
+    relay_badge = runtime_badge("Enabled" if pli_relay_enabled else "Disabled")
+    failover_badge = runtime_badge(pli_failover_mode if pli_failover_enabled else "Disabled", mode=True)
+    observer_badge = runtime_badge(ots_observer_state)
+
     return f'''
 <div class="status-card status-{e(state)}">
   <div class="status-row"><span class="status-pill status-{e(state)}">{e(label)}</span><span class="status-title">Direct EUD Feed Runtime</span></div>
   <div class="status-message">{e(msg)}</div>
-  <div class="status-meta">Installed: {'Yes' if installed else 'No'} - Running: {'Yes' if running else 'No'} - Listening: {'Yes' if listening else 'No'} - Clients: {e(str(clients))}</div>
+  <div class="runtime-groups">
+    <section class="runtime-group">
+      <div class="runtime-group-title">Service</div>
+      <table class="runtime-table">
+        <tbody>
+          <tr><th scope="row">Installed</th><td>{installed_badge}</td></tr>
+          <tr><th scope="row">Running</th><td>{running_badge}</td></tr>
+          <tr><th scope="row">Listening</th><td>{listening_badge}</td></tr>
+          <tr><th scope="row">Clients</th><td><span class="runtime-number">{e(str(clients))}</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+    <section class="runtime-group">
+      <div class="runtime-group-title">PLI Relay</div>
+      <table class="runtime-table">
+        <tbody>
+          <tr><th scope="row">EUD PLI Relay</th><td>{relay_badge}</td></tr>
+          <tr><th scope="row">PLI Failover</th><td>{failover_badge}</td></tr>
+          <tr><th scope="row">Cached EUDs</th><td><span class="runtime-number">{e(str(pli_cached))}</span></td></tr>
+          <tr><th scope="row">Direct Deliveries</th><td><span class="runtime-number">{e(str(pli_relayed))}</span></td></tr>
+          <tr><th scope="row">OTS Duplicates Suppressed</th><td><span class="runtime-number">{e(str(pli_suppressed))}</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+    <section class="runtime-group">
+      <div class="runtime-group-title">OTS Observer</div>
+      <table class="runtime-table">
+        <tbody>
+          <tr><th scope="row">Observer</th><td>{observer_badge}</td></tr>
+          <tr><th scope="row">OTS EUDs</th><td><span class="runtime-number">{e(str(ots_euds))}</span></td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
 </div>
 '''
 
@@ -800,7 +931,13 @@ def adsb_status_html() -> str:
     else:
         pill, label = "failed", "Service Missing"
     msg = js.get("message") or js.get("last_error") or f"Installed: {'Yes' if installed else 'No'}. Running: {'Yes' if running else 'No'}."
-    meta = f"Profile: {js.get('profile','')} - Output: {js.get('output','')} - Published: {js.get('aircraft_published','')}"
+    provider = js.get("active_provider") or ""
+    fallback = "Yes" if js.get("fallback_active") else "No"
+    meta = (
+        f"Profile: {js.get('profile','')} - Output: {js.get('output','')} - Provider: {provider or '—'} - "
+        f"Fallback: {fallback} - Received: {js.get('aircraft_received','')} - "
+        f"Filtered: {js.get('aircraft_filter_excluded','')} - Published: {js.get('aircraft_published','')}"
+    )
     return f'''
 <div class="status-card status-{e(pill)}">
   <div class="status-row"><span class="status-pill status-{e(pill)}">{e(label)}</span><span class="status-title">ADS-B Runtime</span></div>
@@ -874,6 +1011,24 @@ textarea { min-height:420px; font-family:ui-monospace, SFMono-Regular, Menlo, Co
 .adsb-watchlist-row { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:10px; align-items:start; }
 .adsb-watchlist { min-height:150px; resize:vertical; width:100%; box-sizing:border-box; }
 .adsb-watchlist-note { color:#9aaab0; font-size:12px; line-height:1.35; padding-top:22px; }
+.adsb-provider-note { margin:8px 0 10px; padding:9px 10px; border:1px solid #2c4149; border-radius:9px; background:#0b1114; color:#aebdc3; font-size:12px; line-height:1.35; }
+.adsb-filter-shell { margin-top:12px; padding-top:12px; border-top:1px solid #26383f; }
+.adsb-filter-title { color:#f1f7f9; font-size:12px; font-weight:800; margin:0 0 8px; }
+.adsb-altitude-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:9px; margin-bottom:10px; }
+.adsb-altitude-value { display:grid; grid-template-columns:minmax(0,1fr) 52px; gap:6px; align-items:center; }
+.adsb-altitude-value input { min-width:0; }
+.adsb-unit-button { min-height:38px; padding:6px 8px; border-radius:8px; }
+.adsb-unit-button:disabled { opacity:.42; cursor:not-allowed; }
+.adsb-type-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+.adsb-type-card { position:relative; display:grid; grid-template-columns:46px minmax(0,1fr) 24px; gap:8px; align-items:center; min-height:42px; padding:7px 9px; border:1px solid #33464e; border-radius:9px; background:#0b1114; cursor:pointer; user-select:none; }
+.adsb-type-card:hover { border-color:#58707a; }
+.adsb-type-card input { position:absolute; opacity:0; pointer-events:none; }
+.adsb-type-badge { display:grid; place-items:center; min-height:25px; border-radius:6px; border:1px solid #53656d; color:#e9f1f4; background:#1c292f; font-size:10px; font-weight:900; letter-spacing:.06em; }
+.adsb-type-name { color:#dce6ea; font-size:12px; font-weight:800; }
+.adsb-type-check { color:#48d985; font-size:16px; font-weight:900; text-align:center; }
+.adsb-type-card.is-off { opacity:.48; }
+.adsb-type-card.is-off .adsb-type-check { color:#617078; }
+.adsb-filter-help { color:#8fa0a7; font-size:11px; line-height:1.35; margin:8px 0 0; }
 .output-text { font-size:12px; min-height:320px; }
 details.advanced { border:1px solid #27363d; border-radius:10px; padding:10px; margin-top:12px; background:#0b1114; }
 details.advanced summary { cursor:pointer; color:#9fd3e8; font-weight:700; }
@@ -945,7 +1100,7 @@ details.source-card { background:#11191d; border:1px solid #27363d; border-radiu
 .ais-diagnostic-row strong { color:#e7eff2; text-align:right; overflow-wrap:anywhere; }
 .nhc-time-section { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px; margin-top:12px; }
 .nhc-time-grid { display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:8px; }
-@media (max-width:760px) { .nhc-grid-2, .nhc-grid-3, .nhc-time-section { grid-template-columns:1fr; } }
+@media (max-width:760px) { .nhc-grid-2, .nhc-grid-3, .nhc-time-section { grid-template-columns:1fr; } .adsb-altitude-grid { grid-template-columns:1fr; } }
 .inline-check { display:flex; align-items:center; gap:8px; margin-top:8px; }
 .inline-check input { width:auto; }
 input[type=file] { padding:7px; }
@@ -992,6 +1147,21 @@ button:active { transform:translateY(1px); }
 .status-pill.status-complete { background:#12351f; color:#99f2b1; border:1px solid #2d7a4f; }
 .status-failed { border-color:#8a3434; }
 .status-pill.status-failed { background:#3a1515; color:#ffb4b4; border:1px solid #8a3434; }
+.runtime-groups { display:grid; grid-template-columns:.86fr 1.35fr .86fr; gap:10px; margin-top:11px; }
+.runtime-group { overflow:hidden; border:1px solid #27363d; border-radius:9px; background:#091014; min-width:0; }
+.runtime-group-title { padding:8px 10px; color:#9fd3e8; font-size:11px; font-weight:900; letter-spacing:.045em; text-transform:uppercase; background:linear-gradient(180deg, rgba(255,255,255,.035), rgba(0,0,0,.08)); border-bottom:1px solid #27363d; }
+.runtime-table { width:100%; border-collapse:collapse; table-layout:fixed; }
+.runtime-table th, .runtime-table td { padding:7px 10px; border-bottom:1px solid rgba(255,255,255,.055); font-size:11px; line-height:1.2; }
+.runtime-table tr:last-child th, .runtime-table tr:last-child td { border-bottom:none; }
+.runtime-table th { width:64%; color:#8fa2aa; text-align:left; font-weight:700; }
+.runtime-table td { color:#d8e2e6; text-align:right; font-weight:800; white-space:nowrap; }
+.runtime-value-ok, .runtime-value-mode, .runtime-value-warn, .runtime-value-off { display:inline-flex; align-items:center; justify-content:center; min-height:20px; padding:2px 7px; border-radius:999px; font-size:10px; font-weight:900; }
+.runtime-value-ok { border:1px solid #2d7a4f; background:#12351f; color:#99f2b1; }
+.runtime-value-mode { border:1px solid #36515a; background:#0c1519; color:#bdeaff; }
+.runtime-value-warn { border:1px solid #8a6a2c; background:#3a2c12; color:#ffd27a; }
+.runtime-value-off { border:1px solid #56616a; background:#20272c; color:#c7d0d6; }
+.runtime-number { font-variant-numeric:tabular-nums; color:#e6f0f2; }
+@media (max-width:840px) { .runtime-groups { grid-template-columns:1fr; } }
 .test-button { margin-top:10px; font-size:12px; padding:8px 11px; }
 .setup-note { border:1px solid #3b2c2c; background:linear-gradient(180deg,#151719 0%,#101417 100%); border-left:4px solid #b91c1c; border-radius:10px; padding:10px 12px; margin:10px 0 12px; color:#c9d4d8; font-size:13px; line-height:1.38; }
 .small { font-size:12px; color:#8fa2aa; }
@@ -1041,12 +1211,19 @@ hr { border:0; border-top:1px solid #27363d; margin:16px 0; }
 .replay-storage-meter span { display:block; height:100%; background:linear-gradient(90deg,#275f49,#39ff88); box-shadow:0 0 14px rgba(57,255,136,.35); }
 .replay-storage-meter.unlimited span { background:linear-gradient(90deg,#1f5365,#9fd3e8); }
 .replay-period-scroll-shell { position:relative; display:grid; grid-template-columns:minmax(0, 1fr) 15px; gap:8px; border:1px solid #27363d; background:linear-gradient(180deg, rgba(255,255,255,.025), rgba(0,0,0,.08)), #081014; border-radius:10px; padding:8px 7px 8px 8px; box-shadow:inset 0 1px 4px rgba(0,0,0,.55); }
+.replay-period-toolbar { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:6px; }
+.replay-period-toolbar label { margin:0; }
+.replay-select-all-button { height:29px; padding:0 11px; border:1px solid #53666f; border-radius:6px; background:#1a252b; color:#dce8ed; font-size:11px; font-weight:800; cursor:pointer; }
+.replay-select-all-button:hover { background:#24343b; }
 .replay-period-viewport { height:152px; min-height:152px; max-height:152px; overflow:auto; scrollbar-width:none; -ms-overflow-style:none; }
 .replay-period-viewport::-webkit-scrollbar { display:none; width:0; height:0; }
 .replay-period-list { display:grid; gap:7px; }
 .replay-period-row { display:grid; grid-template-columns:16px minmax(0,1fr) auto; gap:7px; align-items:center; padding:7px 8px; border:1px solid #27363d; background:#0b1114; border-radius:9px; color:#d8e2e6; min-height:46px; }
 .replay-period-row:hover { border-color:#496470; background:#0d171b; }
 .replay-period-row.selected { border-color:rgba(57,255,136,.45); background:rgba(57,255,136,.065); box-shadow:0 0 10px rgba(57,255,136,.10); }
+.replay-period-gap-row { display:flex; align-items:center; gap:7px; min-height:22px; padding:3px 8px; border:1px solid #31505c; background:#102027; border-radius:7px; color:#a8cedb; font-size:10px; font-weight:850; letter-spacing:.01em; text-align:center; }
+.replay-period-gap-row::before, .replay-period-gap-row::after { content:""; flex:1; height:1px; background:#31505c; opacity:.8; }
+.replay-period-gap-label { white-space:nowrap; }
 .replay-period-merge-check { display:flex; align-items:center; justify-content:center; margin:0; padding:0; }
 .replay-period-merge-check input { width:15px; height:15px; margin:0; accent-color:#39ff88; }
 .replay-period-main { min-width:0; }
@@ -1073,10 +1250,38 @@ hr { border:0; border-top:1px solid #27363d; margin:16px 0; }
 .replay-merge-button { height:31px; padding:0 12px; border:1px solid #35694f; border-radius:6px; background:#123a28; color:#d0f9e0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif; font-size:12px; font-weight:700; letter-spacing:0; cursor:pointer; white-space:nowrap; }
 .replay-merge-button:hover { background:#194932; }
 .replay-merge-button:disabled { border-color:#33434a; background:#192126; color:#6f838c; cursor:not-allowed; }
+.replay-delete-selected-button { border-color:#7b4a4a; background:#3a1e22; color:#ffd9dd; }
+.replay-delete-selected-button:hover { background:#4a252b; }
+.replay-delete-selected-button:disabled { border-color:#33434a; background:#192126; color:#6f838c; }
 .replay-merge-message,.replay-index-message { display:none; margin-top:8px; border:1px solid rgba(232,93,93,.55); background:rgba(80,17,17,.20); color:#ffdada; border-radius:8px; padding:7px 9px; font-size:10.5px; font-weight:800; }
 .replay-merge-message.show,.replay-index-message.show { display:block; }
 .replay-rebuild-button { border-color:#496873; background:#132b34; color:#d7f5ff; }
 .replay-rebuild-button:hover { background:#1b3944; }
+.replay-index-status-panel { border:1px solid #27363d; background:#0b1114; border-radius:10px; padding:10px; margin-top:12px; box-shadow:inset 0 1px 0 rgba(255,255,255,.04), 0 1px 5px rgba(0,0,0,.25); }
+.replay-index-status-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+.replay-index-status-head strong { color:#f1f7f9; font-size:12px; font-weight:900; }
+.replay-index-status-auto { color:#8fa2aa; font-size:9.5px; font-weight:800; }
+.replay-index-status-list { display:grid; gap:6px; }
+.replay-index-status-row { border:1px solid #31434c; background:#0c1519; border-radius:8px; padding:7px 8px; }
+.replay-index-status-line { display:flex; align-items:center; justify-content:space-between; gap:10px; min-width:0; }
+.replay-index-status-label { color:#d8e2e6; font-size:10.5px; font-weight:850; }
+.replay-index-state { display:inline-flex; align-items:center; gap:5px; color:#c7d0d6; font-size:9.5px; font-weight:950; letter-spacing:.025em; text-transform:uppercase; white-space:nowrap; }
+.replay-index-state::before { content:""; width:6px; height:6px; flex:0 0 auto; border-radius:999px; background:#718087; box-shadow:0 0 7px rgba(113,128,135,.35); }
+.replay-index-state.ready { color:#a8f4c2; }
+.replay-index-state.ready::before { background:#39ff88; box-shadow:0 0 8px rgba(57,255,136,.70); }
+.replay-index-state.working { color:#ffe58b; }
+.replay-index-state.working::before { background:#ffd95a; box-shadow:0 0 8px rgba(255,217,90,.55); }
+.replay-index-state.error { color:#ffb4b4; }
+.replay-index-state.error::before { background:#ff4d4d; box-shadow:0 0 8px rgba(255,77,77,.58); }
+.replay-index-progress { display:none; height:6px; margin-top:6px; overflow:hidden; border-radius:999px; background:#263239; }
+.replay-index-progress.show { display:block; }
+.replay-index-progress span { display:block; height:100%; width:0%; border-radius:999px; background:linear-gradient(90deg,#9b842c,#ffe36b); transition:width .2s ease; }
+.replay-index-status-detail { display:none; justify-content:space-between; gap:8px; margin-top:5px; color:#8fa2aa; font-size:9.5px; font-weight:750; }
+.replay-index-status-detail.show { display:flex; }
+.replay-index-metrics { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:6px; margin-top:7px; }
+.replay-index-metric { border:1px solid #27363d; border-radius:8px; background:rgba(255,255,255,.018); padding:6px 8px; min-width:0; }
+.replay-index-metric span { display:block; color:#8fa2aa; font-size:9px; font-weight:800; }
+.replay-index-metric strong { display:block; margin-top:2px; color:#f1f7f9; font-size:10.5px; font-weight:900; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .replay-tak-scrollbar { position:relative; border-radius:999px; background:linear-gradient(180deg, #142229 0%, #091014 52%, #05090b 100%); border:1px solid #2c3d45; box-shadow:inset 0 1px 0 rgba(255,255,255,.08), inset 0 -1px 0 rgba(0,0,0,.85), inset 0 0 8px rgba(0,0,0,.70); min-height:100%; }
 .replay-tak-scrollbar::before, .replay-tak-scrollbar::after { content:""; position:absolute; left:50%; width:5px; height:5px; transform:translateX(-50%); border-radius:999px; background:#3f4d52; box-shadow:inset 0 0 4px rgba(0,0,0,.75); }
 .replay-tak-scrollbar::before { top:5px; }
@@ -1620,6 +1825,40 @@ def replay_save_env_from_fields(fields) -> None:
         values[key] = val(key, current.get(key, "true"))
     replay_write_env(values)
 
+def replay_period_gap_seconds(newer: dict, older: dict) -> int:
+    """Return the real chronological gap between adjacent newest-first periods."""
+    try:
+        newer_start = replay_parse_time_input(str((newer or {}).get("start_utc") or ""))
+        older_end = replay_parse_time_input(str((older or {}).get("end_utc") or ""))
+        if newer_start is None or older_end is None:
+            return 0
+        return max(0, int(round((newer_start - older_end).total_seconds())))
+    except Exception:
+        return 0
+
+
+def replay_gap_duration_display(total_seconds: int) -> str:
+    seconds = max(0, int(total_seconds or 0))
+    if seconds <= 0:
+        return ""
+    parts = []
+    for unit_seconds, singular, plural in ((86400, "day", "days"), (3600, "hour", "hours"), (60, "minute", "minutes")):
+        value, seconds = divmod(seconds, unit_seconds)
+        if value:
+            parts.append(f"{value} {singular if value == 1 else plural}")
+    if seconds or not parts:
+        parts.append(f"{seconds} {'second' if seconds == 1 else 'seconds'}")
+    return " ".join(parts)
+
+
+def replay_gap_row_html(newer: dict, older: dict) -> str:
+    gap_seconds = replay_period_gap_seconds(newer, older)
+    if gap_seconds <= 0:
+        return ""
+    label = replay_gap_duration_display(gap_seconds) + " gap"
+    return f'<div class="replay-period-gap-row" data-replay-gap-row data-gap-seconds="{gap_seconds}" aria-label="{e(label)}"><span class="replay-period-gap-label">{e(label)}</span></div>'
+
+
 def replay_mode_card_html(token: str) -> str:
     replay = replay_merged_env()
     replay_saved = replay_parse_env()
@@ -1654,12 +1893,16 @@ def replay_mode_card_html(token: str) -> str:
             period_name = str(item.get("name") or start)
             period_rows.append(
                 f'<div class="replay-period-row{selected}" data-replay-period-row data-start-utc="{e(start_utc)}" data-end-utc="{e(end_utc)}" data-custom-start="{e(custom_start)}" data-custom-end="{e(custom_end)}" data-duration-seconds="{e(str(duration_seconds))}" data-period-label="{e(period_name)}" data-size-display="{e(size_display)}">'
-                f'<label class="replay-period-merge-check" title="Select for merge"><input type="checkbox" class="replay-merge-select" aria-label="Select recording for merge"></label>'
+                f'<label class="replay-period-merge-check" title="Select recording"><input type="checkbox" class="replay-merge-select" aria-label="Select recording"></label>'
                 f'<div class="replay-period-main"><strong>{e(period_name)}</strong><span>{e(start)}–{e(end)} · {e(duration_display)}</span></div>'
                 f'<div class="replay-period-right"><div class="replay-period-meta">{e(size_display)}</div><div class="replay-period-actions"><button class="replay-period-rename" type="button" aria-label="Rename replay period" title="Rename">✎</button><button class="replay-period-delete-x" type="button" aria-label="Delete replay period" title="Delete">×</button></div></div>'
                 f'<div class="replay-period-rename-row"><input class="replay-period-rename-input" maxlength="100" value="{e(period_name)}" aria-label="Recording name"><button class="replay-period-rename-save" type="button">Save</button><button class="replay-period-rename-cancel" type="button">Cancel</button></div>'
                 f'</div>'
             )
+            if idx + 1 < len(display_periods):
+                gap_row = replay_gap_row_html(item, display_periods[idx + 1])
+                if gap_row:
+                    period_rows.append(gap_row)
         period_html = "\n".join(period_rows)
         custom_range_text = f'{periods[0].get("start", "")}–{periods[-1].get("end", "")}'
     else:
@@ -1724,6 +1967,61 @@ def replay_mode_card_html(token: str) -> str:
     index_button_disabled = " disabled" if index_rebuilding else ""
     index_initial_message = str(period_index.get("rebuild_message") or "") if index_rebuilding else ""
     index_initial_class = " show" if index_initial_message else ""
+    maintenance = status.get("maintenance") if isinstance(status.get("maintenance"), dict) else replay_maintenance_status()
+    search_maintenance = maintenance.get("search_index") if isinstance(maintenance.get("search_index"), dict) else {}
+    checkpoint_maintenance = maintenance.get("state_checkpoints") if isinstance(maintenance.get("state_checkpoints"), dict) else {}
+
+    def _index_ui_state(state_value: str, ready: bool, running: bool = False, progress: float = 0.0) -> tuple[str, str]:
+        state_name = str(state_value or "unknown").strip().lower()
+        if ready or state_name in ("ready", "ready-with-warnings"):
+            return "READY", "ready"
+        if state_name in ("extending", "pruning"):
+            return state_name.upper(), "working"
+        if running or state_name in ("queued", "rebuilding", "updating"):
+            suffix = f" · {max(0.0, min(100.0, float(progress or 0.0))):.1f}%" if progress else ""
+            return f"REBUILDING{suffix}", "working"
+        if state_name in ("error", "failed", "repair-required"):
+            return "ERROR", "error"
+        if state_name in ("missing", "not-built", "not_built"):
+            return "NOT BUILT", "missing"
+        return state_name.replace("_", " ").upper() or "UNKNOWN", "missing"
+
+    def _status_time(value: object) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return "—"
+        try:
+            parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return parsed.astimezone().strftime("%m/%d/%Y %I:%M %p")
+        except Exception:
+            return text
+
+    period_label, period_class = _index_ui_state(
+        str(period_index.get("state") or "unknown"), bool(period_index.get("ready")),
+        bool(period_index.get("rebuild_in_progress")), float(period_index.get("rebuild_progress_percent") or 0.0),
+    )
+    search_progress = float(search_maintenance.get("progress_percent") or 0.0)
+    search_label, search_class = _index_ui_state(
+        str(search_maintenance.get("state") or "unknown"), bool(search_maintenance.get("ready")),
+        bool(search_maintenance.get("running")), search_progress,
+    )
+    checkpoint_progress = float(checkpoint_maintenance.get("progress_percent") or 0.0)
+    checkpoint_label, checkpoint_class = _index_ui_state(
+        str(checkpoint_maintenance.get("state") or "unknown"), bool(checkpoint_maintenance.get("ready")),
+        bool(checkpoint_maintenance.get("running")), checkpoint_progress,
+    )
+    search_progress_class = " show" if search_class == "working" else ""
+    search_detail_class = " show" if search_class == "working" else ""
+    checkpoint_progress_class = " show" if checkpoint_class == "working" else ""
+    checkpoint_detail_class = " show" if checkpoint_class == "working" else ""
+    search_chunks = int(search_maintenance.get("chunk_count") or 0)
+    search_total_chunks = int(search_maintenance.get("total_chunk_count") or period_index.get("chunk_count") or 0)
+    search_identity_count = int(search_maintenance.get("identity_count") or 0)
+    search_alias_count = int(search_maintenance.get("alias_count") or 0)
+    checkpoint_count = int(checkpoint_maintenance.get("checkpoint_count") or 0)
+    search_last_successful = _status_time(search_maintenance.get("last_successful_at"))
     return f'''
 <details class="card collapsible-card replay-card" data-card-id="{e(cid)}"{open_attr}>
 <summary class="card-header"><span class="chev" aria-hidden="true"></span>
@@ -1749,14 +2047,36 @@ def replay_mode_card_html(token: str) -> str:
 
   <div class="replay-panel">
     <div class="replay-panel-head"><div><h3>Playback</h3><p class="replay-panel-subtitle">Select a recorded period for playback or merge.</p></div></div>
-    <label>Available replay data</label>
+    <div class="replay-period-toolbar"><label>Available replay data</label><button class="replay-select-all-button" type="button" id="replaySelectAll">Select All</button></div>
     <div class="replay-period-scroll-shell">
       <div class="replay-period-viewport" id="replayPeriodViewport"><div class="replay-period-list" id="replayPeriodList">{period_html}</div></div>
       <div class="replay-tak-scrollbar active" id="replayPeriodScrollbar"><div class="replay-tak-thumb" id="replayPeriodThumb"></div></div>
     </div>
-    <div class="replay-merge-footer"><span class="replay-merge-selection" id="replayMergeSelection">Select two adjacent recordings to merge.</span><div class="replay-merge-actions"><button class="replay-merge-button replay-rebuild-button" type="button" id="replayRebuildIndex"{index_button_disabled}>{e(index_button_text)}</button><button class="replay-merge-button" type="button" id="replayMergeSelected">Merge Selected</button></div></div>
+    <div class="replay-merge-footer"><span class="replay-merge-selection" id="replayMergeSelection">Select recordings for delete or merge.</span><div class="replay-merge-actions"><button class="replay-merge-button replay-delete-selected-button" type="button" id="replayDeleteSelected" disabled>Delete Selected</button><button class="replay-merge-button replay-rebuild-button" type="button" id="replayRebuildIndex"{index_button_disabled}>{e(index_button_text)}</button><button class="replay-merge-button" type="button" id="replayMergeSelected">Merge Selected</button></div></div>
     <div class="replay-index-message{index_initial_class}" id="replayIndexMessage" role="status" aria-live="polite">{e(index_initial_message)}</div>
     <div class="replay-merge-message" id="replayMergeMessage" role="status" aria-live="polite"></div>
+    <div class="replay-index-status-panel" id="replayIndexStatusPanel" aria-label="Replay index status">
+      <div class="replay-index-status-head"><strong>Replay Index Status</strong><span class="replay-index-status-auto">Auto-refresh</span></div>
+      <div class="replay-index-status-list">
+        <div class="replay-index-status-row">
+          <div class="replay-index-status-line"><span class="replay-index-status-label">Period Index</span><span id="replayPeriodIndexState" class="replay-index-state {e(period_class)}">{e(period_label)}</span></div>
+        </div>
+        <div class="replay-index-status-row">
+          <div class="replay-index-status-line"><span class="replay-index-status-label">Search Index</span><span id="replaySearchIndexState" class="replay-index-state {e(search_class)}">{e(search_label)}</span></div>
+          <div id="replaySearchIndexProgress" class="replay-index-progress{search_progress_class}"><span id="replaySearchIndexProgressFill" style="width:{max(0.0,min(100.0,search_progress)):.1f}%"></span></div>
+          <div id="replaySearchIndexDetail" class="replay-index-status-detail{search_detail_class}"><span id="replaySearchIndexChunkText">{search_chunks:,} / {search_total_chunks:,} chunks</span><span id="replaySearchIndexIdentityText">{search_identity_count:,} identities</span></div>
+        </div>
+        <div class="replay-index-status-row">
+          <div class="replay-index-status-line"><span class="replay-index-status-label">State Checkpoints</span><span id="replayStateCheckpointState" class="replay-index-state {e(checkpoint_class)}">{e(checkpoint_label)}</span></div>
+          <div id="replayStateCheckpointProgress" class="replay-index-progress{checkpoint_progress_class}"><span id="replayStateCheckpointProgressFill" style="width:{max(0.0,min(100.0,checkpoint_progress)):.1f}%"></span></div>
+          <div id="replayStateCheckpointDetail" class="replay-index-status-detail{checkpoint_detail_class}"><span id="replayStateCheckpointCountText">{checkpoint_count:,} checkpoints</span><span id="replayStateCheckpointMessage">{e(str(checkpoint_maintenance.get('message') or ''))}</span></div>
+        </div>
+      </div>
+      <div class="replay-index-metrics">
+        <div class="replay-index-metric"><span>Search aliases</span><strong id="replaySearchAliasCount">{search_alias_count:,}</strong></div>
+        <div class="replay-index-metric"><span>Last successful</span><strong id="replaySearchLastSuccessful">{e(search_last_successful)}</strong></div>
+      </div>
+    </div>
     <div class="replay-custom-popup" id="replayCustomPopup">
       <div class="replay-custom-popup-header"><div><h4 class="replay-custom-popup-title">Custom Replay Window</h4><p class="replay-custom-popup-subtitle">Select a date range and exact playback times.</p></div><button class="replay-custom-close" type="button" id="replayCustomClose" aria-label="Close custom replay window" title="Close"><span class="close-glyph" aria-hidden="true">×</span></button></div>
       <div class="replay-custom-body">
@@ -2685,12 +3005,12 @@ def webgui_auth_setup_html(token: str) -> str:
     return f"""
 <div class="auth-setup-card">
   <h2>Web GUI Secure Authentication Setup</h2>
-  <p>TAK Gateway Web GUI authentication is standardized on <strong>Client Certificate + Linux User</strong>. This setup dialog will reappear until the auth checklist and secure HTTPS frontend are complete. The secure Web GUI listens on <code>https://&lt;server-ip&gt;:9443/setup</code>.</p>
+  <p>TAK Gateway Web GUI requires an authorized <strong>Linux user login</strong>. A browser/client certificate is optional unless enabled under Configure Security. HTTPS uses a server certificate. Access the portal at <code>https://&lt;server-ip&gt;:9443/setup</code>.</p>
   <div class="auth-steps">
     <div class="auth-step">{state(bool(st.get('group_exists')))}<div><strong>1. Create/verify Linux admin group</strong><p>Required group: <code>{e(AUTH_GROUP)}</code></p><p>Installer creates this group automatically. Manual command: <code>sudo tak-gateway-auth create-group</code></p></div></div>
     <div class="auth-step">{state(bool(users))}<div><strong>2. Add at least one non-root Linux admin user</strong><p>Current authorized users: <code>{e(users_text)}</code></p><p>Add a user manually: <code>sudo usermod -aG {e(AUTH_GROUP)} &lt;linux-user&gt;</code></p><p>The user may need to log out/back in or reboot before new group membership applies.</p></div></div>
     <div class="auth-step">{state(bool(st.get('client_ca_exists')))}<div><strong>3. Create/verify Web GUI client certificate CA</strong><p>CA certificate path: <code>{e(ca_text)}</code></p><p>The CA private key stays root-owned under <code>/etc/tak-gateway/webgui-auth/ca</code>.</p></div></div>
-    <div class="auth-step">{state(cert_count > 0)}<div><strong>4. Generate the first browser/client certificate</strong><p>Active client certificates: <code>{cert_count}</code>. Generated .p12 bundles are exported under <code>{e(export_dir)}</code>.</p>
+    <div class="auth-step">{state(True)}<div><strong>4. Optional browser/client certificate</strong><p>Active client certificates: <code>{cert_count}</code>. Generated .p12 bundles are exported under <code>{e(export_dir)}</code>.</p>
       <form class="auth-mini-form" method="post" action="/auth-create-client-cert">
         <input type="hidden" name="token" value="{e(token)}">
         <label>Certificate Name<input name="client_cert_name" value="admin-laptop"></label>
@@ -2772,7 +3092,105 @@ def tak_map_enrollment_label_error(label: str) -> str:
     return ""
 
 
-def tak_map_enrollment_card_html(token: str, base_url: str = "") -> str:
+def security_policy_card_html(token: str) -> str:
+    policy = auth_security_policy()
+    rows = (
+        ("web_portal", "Web Portal", "HTTPS 9443 /setup and login. Without a client certificate, Linux username/password and session are still mandatory."),
+        ("gateway_data", "Gateway Data (TAK Map / TAK Rig / XTAK)", "Read-only snapshot, capabilities and health. Without a client certificate, trusted LAN/VPN readers can connect."),
+        ("replay_api", "Replay API", "Read-only recorded data. Without a client certificate, trusted LAN/VPN readers can connect."),
+        ("controller_api", "Controller API", "Recording and Replay controls. Without a client certificate, a logged-in Web Portal administrator session is still mandatory."),
+    )
+    options = []
+    for key, title, description in rows:
+        required = policy[key]
+        options.append(
+            f'<div class="enroll-note" style="margin-bottom:12px">'
+            f'<label for="cert-{e(key)}"><strong>{e(title)}</strong></label>'
+            f'<select id="cert-{e(key)}" name="cert_{e(key)}">'
+            f'<option value="required"{" selected" if required else ""}>Client certificate required</option>'
+            f'<option value="optional"{" selected" if not required else ""}>No client certificate required</option>'
+            f'</select><div class="enroll-help">{e(description)}</div></div>'
+        )
+    return (
+        '<form method="post" action="/security-policy-save">'
+        f'<input type="hidden" name="token" value="{e(token)}">'
+        '<h3>Client Certificate Requirements</h3>'
+        '<p class="enroll-help">Settings take effect immediately; no gateway reinstall is needed. '
+        'Client certificates remain supported when optional. HTTPS continues using its server certificate.</p>'
+        + "".join(options)
+        + '<p class="enroll-help">When enabling portal certificate enforcement, first install an authorized '
+        'browser certificate; enabling it without one can lock out your browser. '
+        'The Gateway never removes the Linux administrator login.</p>'
+        + '<div class="enroll-actions"><button class="enroll-button" type="submit">Save Security Settings</button></div>'
+        '</form>'
+    )
+
+
+
+def tak_rig_certificate_card_html(token: str, gateway_url: str) -> str:
+    base = (gateway_url or "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        base = "https://<server-ip>:9443"
+    return f"""
+<h3>TAK Rig Certificate Enrollment (Android)</h3>
+<p class="enroll-help">Issue a separate, password-protected PKCS#12 identity for each device. Certificate access is read-only: Gateway Data and Replay. It does not allow Controller API operations or Web Portal login.</p>
+<form method="post" action="/tak-rig-cert-create" autocomplete="off">
+<input type="hidden" name="token" value="{e(token)}">
+<div class="enroll-grid">
+  <div><label for="tak-rig-device">Device Name</label><input id="tak-rig-device" required name="rig_device_name" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="TAK-Rig-01"></div>
+  <div><label for="tak-rig-password">Certificate Bundle Password</label><input id="tak-rig-password" required type="password" minlength="12" maxlength="256" name="rig_p12_password" autocomplete="new-password"></div>
+  <div><label for="tak-rig-base">Gateway HTTPS URL</label><input id="tak-rig-base" required name="rig_gateway_url" value="{e(base)}"></div>
+</div>
+<div class="enroll-note">The password is never stored. The initial ZIP download contains a .p12 certificate, the Gateway CA certificate, and reference JSON connection settings. Store it securely. TAK Rig supports manual certificate/trust imports; one-step ZIP enrollment requires a later TAK Rig update.</div>
+<div class="enroll-actions"><button class="enroll-button" type="submit">Generate &amp; Download TAK Rig Certificate Bundle</button></div>
+</form>
+"""
+
+
+def managed_certificate_registry_html(token: str) -> str:
+    certs = auth_list_managed_client_certs()
+    rows = []
+    for item in certs:
+        kind = str(item.get("type") or "")
+        name = str(item.get("name") or "")
+        revoked = bool(item.get("revoked"))
+        status = "REVOKED" if revoked else "ACTIVE"
+        timestamp = item.get("revoked_at") if revoked else item.get("created_at")
+        fingerprint = str(item.get("fingerprint_sha256") or "")
+        if not fingerprint:
+            fingerprint = "Not recorded (legacy)"
+        revoke_button = (
+            '<span class="enroll-help">Revoked</span>' if revoked else
+            f'<form method="post" action="/security-cert-revoke" onsubmit="return confirm(\'Revoke {e(kind)} certificate {e(name)}? Existing clients using this certificate will lose authenticated API access.\')">'
+            f'<input type="hidden" name="token" value="{e(token)}">'
+            f'<input type="hidden" name="cert_kind" value="{e(kind)}">'
+            f'<input type="hidden" name="cert_name" value="{e(name)}">'
+            '<button class="enroll-button" type="submit">Revoke</button></form>'
+        )
+        rows.append(
+            '<tr>'
+            f'<td><strong>{e(item.get("type_label") or kind)}</strong><div class="enroll-help">{e(item.get("scope") or "")}</div></td>'
+            f'<td>{e(name)}</td><td>{e(status)}<div class="enroll-help">{e(timestamp or "")}</div></td>'
+            f'<td><div style="overflow-wrap:anywhere">{e(fingerprint)}</div><div class="enroll-help">Expires: {e(item.get("expires_at") or "unknown")}</div></td>'
+            f'<td>{revoke_button}</td></tr>'
+        )
+    tbody = "".join(rows) if rows else '<tr><td colspan="5">No managed client certificates have been issued.</td></tr>'
+    return (
+        '<h3>Issued Certificates &amp; Individual Revocation</h3>'
+        '<p class="enroll-help">Registry includes Web Portal, TAK Map, TAK Rig, Replay, and Controller client certificates. '
+        'Only metadata is displayed; private keys and certificate passwords are never shown. '
+        'Revocation immediately removes an identity from Gateway certificate authorization on subsequent requests. '
+        'It does not block certificate-free trusted-network API reads or connections already established elsewhere.</p>'
+        '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead>'
+        '<tr><th>Purpose</th><th>Name</th><th>Status</th><th>SHA-256 fingerprint / expiry</th><th>Action</th></tr>'
+        '</thead><tbody>' + tbody + '</tbody></table></div>'
+    )
+
+
+def tak_map_enrollment_card_html(token: str, base_url: str = "", *, credential_csrf_token: str = "") -> str:
+    # Certificate issuance/revocation use per-login-session CSRF tokens, not
+    # the short bootstrap PIN which may rotate independently of login sessions.
+    credential_csrf_token = credential_csrf_token or ""
     detected_keys = detected_replay_ssh_keys()
     gateway_default = str(base_url or "").strip().rstrip("/")
     if not gateway_default.startswith("https://"):
@@ -2788,9 +3206,16 @@ def tak_map_enrollment_card_html(token: str, base_url: str = "") -> str:
         key_options = '<option value="" selected>No usable private keys detected</option><option value="__custom__">Custom path…</option>'
         key_note = "No private key with secure permissions was detected. Choose Custom path… or use password authentication."
     return f"""
-<details class="card collapsible-card enroll-card" data-card-id="tak-map-enrollment"{" open" if ui_card_open("tak-map-enrollment", ui_card_open("replay-enrollment", True)) else ""}>
-<summary class="card-header"><span class="chev" aria-hidden="true"></span><div class="title-block"><div class="title-row"><h2>Configure TAK Map Enrollment</h2><span class="badge">Automated SSH Setup</span></div><div class="card-desc">Create or migrate one reusable TAK Map service identity, configure protected Gateway APIs, and enable direct HTTPS basemap access.</div></div></summary>
+<details class="card collapsible-card enroll-card" data-card-id="configure-security"{" open" if ui_card_open("configure-security", ui_card_open("tak-map-enrollment", True)) else ""}>
+<summary class="card-header"><span class="chev" aria-hidden="true"></span><div class="title-block"><div class="title-row"><h2>Configure Security</h2><span class="badge">Certificate Requirements</span></div><div class="card-desc">Choose which connections require client certificates. The Web Portal always requires an authorized Linux user login.</div></div></summary>
 <div class="card-body"><div class="body-inner">
+{security_policy_card_html(token)}
+<hr style="margin:18px 0">
+{tak_rig_certificate_card_html(credential_csrf_token, gateway_default)}
+<hr style="margin:18px 0">
+{managed_certificate_registry_html(credential_csrf_token)}
+<details class="enroll-advanced" style="margin-top:18px"><summary style="cursor:pointer;font-weight:700;margin:8px 0 16px">Advanced: TAK Map Service Enrollment (SSH)</summary>
+<p class="enroll-help">Use this optional SSH setup to enable direct HTTPS basemap access and install a TAK Map service identity when desired.</p>
 <form method="post" action="/tak-map-enrollment-configure" autocomplete="off">
 <input type="hidden" name="token" value="{e(token)}">
 <div class="enroll-grid">
@@ -2806,8 +3231,9 @@ def tak_map_enrollment_card_html(token: str, base_url: str = "") -> str:
 <div><label>TAK Map Server Label</label><input required name="enroll_label" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}" placeholder="takmapserver01"><div class="enroll-help">This durable identity represents one TAK Map server across Replay, Gateway Data, and future protected TAK Map services.</div><div class="enroll-help">Reusing an existing label migrates or refreshes that server in place. A valid existing Replay certificate is reused rather than replaced.</div></div>
 </div>
 <div class="enroll-note">SSH and sudo credentials are used only for this enrollment operation. They are not saved to disk or written to TAK Gateway configuration.</div>
-<div class="enroll-note">The browser-facing basemap catalog, XML, and tile paths use the Gateway HTTPS server certificate and do not require a browser client certificate. Client browsers must trust that server certificate.</div><div class="enroll-actions"><button class="enroll-button" type="submit">Configure TAK Map Enrollment</button></div>
+<div class="enroll-note">The browser-facing basemap catalog, XML, and tile paths use the Gateway HTTPS server certificate and do not require a browser client certificate. Client browsers must trust that server certificate.</div><div class="enroll-actions"><button class="enroll-button" type="submit">Enroll TAK Map Service</button></div>
 </form>
+</details>
 <script>
 (function () {{
   var auth = document.getElementById('enrollAuth');
@@ -3050,7 +3476,7 @@ def priority_chain_card_html(token: str) -> str:
 {collapsible_close()}
 '''
 
-def form_html(token: str, message: str = "", base_url: str = "") -> str:
+def form_html(token: str, message: str = "", base_url: str = "", credential_csrf_token: str = "") -> str:
     if not message:
         message = str(consume_setup_notice().get("message") or "")
     core = parse_env(CORE_ENV)
@@ -3059,6 +3485,29 @@ def form_html(token: str, message: str = "", base_url: str = "") -> str:
     mesh = parse_env(MESH_ENV)
     external = parse_env(EXTERNAL_ENV)
     adsb_watchlist_text = "\n".join(read_adsb_watchlist())
+    adsb_alt_mode = str(adsb.get("ADSB_FILTER_ALTITUDE_MODE") or "all").strip().lower()
+    if adsb_alt_mode not in ("all", "above", "below"):
+        adsb_alt_mode = "all"
+    adsb_alt_unit = str(adsb.get("ADSB_FILTER_ALTITUDE_UNIT") or "ft").strip().lower()
+    if adsb_alt_unit not in ("ft", "m"):
+        adsb_alt_unit = "ft"
+    try:
+        adsb_alt_ft = max(0.0, float(str(adsb.get("ADSB_FILTER_ALTITUDE_FT") or "10000").strip()))
+    except Exception:
+        adsb_alt_ft = 10000.0
+    adsb_alt_value = adsb_alt_ft if adsb_alt_unit == "ft" else adsb_alt_ft * 0.3048
+    adsb_alt_value_text = str(int(round(adsb_alt_value)))
+    adsb_range_mode = str(adsb.get("ADSB_RANGE_MODE") or "manual").strip().lower()
+    if adsb_range_mode not in ("manual", "default"):
+        adsb_range_mode = "manual"
+    adsb_range_text = str(adsb.get("ADSB_RANGE_MILES") or adsb.get("ADSB_RANGE_NM") or "10").strip()
+    try:
+        adsb_range_value = float(adsb_range_text)
+        if not (1.0 <= adsb_range_value <= 288.0):
+            raise ValueError
+        adsb_range_text = (f"{adsb_range_value:.3f}").rstrip("0").rstrip(".")
+    except Exception:
+        adsb_range_text = "10"
     base_url = base_url or public_base_url("")
     custom_js_dt = dt.datetime.now().astimezone().replace(second=0, microsecond=0)
     custom_calendar_year = custom_js_dt.year
@@ -3070,6 +3519,7 @@ def form_html(token: str, message: str = "", base_url: str = "") -> str:
 .auto-apply-toast.show {{ opacity:1; transform:translateY(0); }}
 .auto-apply-toast.error {{ color:#ffdada; border-color:rgba(232,93,93,.62); background:rgba(28,12,14,.94); }}
 .replay-name-save-row{{display:flex;gap:8px;align-items:center}}.replay-name-save-row input{{flex:1;min-width:0}}
+.adsb-range-edit-row{{display:grid;grid-template-columns:minmax(0,1fr) 58px;gap:7px;align-items:center}}.adsb-range-auto-button{{height:38px;border:1px solid #53666f;border-radius:8px;background:#1a252b;color:#dce8ed;font-weight:850;cursor:pointer}}.adsb-range-auto-button.selected{{border-color:#8f9da6;background:linear-gradient(180deg,#b9c4cb 0%,#66757e 100%);color:#263238}}
 </style></head>
 <body><div class="wrap">
 <div class="topbar"><div class="brandbar"><img class="tg-logo" src="{WEBGUI_LOGO_DATA_URI}" alt="TAK Gateway logo"><div class="titleblock"><h1>TAK Gateway Setup</h1>
@@ -3101,22 +3551,37 @@ def form_html(token: str, message: str = "", base_url: str = "") -> str:
 
 {basemaps_card_html(token, base_url)}
 
-{collapsible_card_start("ADS-B Source", "Airplanes.live ADS-B aircraft publishing.", bool_select("ADSB_ENABLE", adsb.get("ADSB_ENABLE", "false")), bool_value(adsb.get("ADSB_ENABLE", "false")), open=True)}
+{collapsible_card_start("ADS-B Source", "Airplanes.live primary ADS-B with automatic ADSB.lol fallback.", bool_select("ADSB_ENABLE", adsb.get("ADSB_ENABLE", "false")), bool_value(adsb.get("ADSB_ENABLE", "false")), open=True)}
 {adsb_status_html()}
 <input type="hidden" name="ADSB_SOURCE_TYPE" value="airplanes_live">
 <input type="hidden" name="ADSB_SOURCE_URL" value="https://api.airplanes.live/v2/point/{{lat}}/{{lon}}/{{radius_nm}}">
 <input type="hidden" name="ADSB_SOURCE_PARSER" value="airplanes_live">
+<input type="hidden" name="ADSB_FALLBACK_ENABLE" value="true">
+<input type="hidden" name="ADSB_FALLBACK_URL" value="https://api.adsb.lol/v2/point/{{lat}}/{{lon}}/{{radius_nm}}">
+<input type="hidden" name="ADSB_PRIMARY_RETRY_SECONDS" value="600">
 <input type="hidden" name="ADSB_DYNAMIC_URL_ENABLE" value="true">
 <input type="hidden" name="ADSB_CENTER_SOURCE" value="eud-priority-chain">
 <input type="hidden" name="ADSB_MANUAL_CENTER" value="">
 <input type="hidden" name="ADSB_SOURCE_TIMEOUT_SECONDS" value="{e(adsb.get('ADSB_SOURCE_TIMEOUT_SECONDS','10'))}">
 <input type="hidden" name="ADSB_SOURCE_HEADER_1_NAME" value="">
 <input type="hidden" name="ADSB_SOURCE_HEADER_1_VALUE" value="">
+<div class="adsb-provider-note"><strong>Provider policy:</strong> Airplanes.live is primary. On transport/TLS/timeout/non-2xx/invalid response, TAK Gateway uses ADSB.lol and probes Airplanes.live again after 10 minutes. A valid empty aircraft response does not trigger fallback.</div>
 <div class="nhc-grid-2">
 <div class="nhc-group"><div class="nhc-group-title">Aircraft Publishing</div>
 <div><label>Output</label><select name="ADSB_OUTPUT">{''.join([f'<option value="{v}" {"selected" if adsb.get("ADSB_OUTPUT","direct-feed")==v else ""}>{label}</option>' for v,label in [('tak-server','TAK Server / OTS Only'),('direct-feed','Direct EUD Feed Only'),('failover-direct-feed','Failover to Direct EUD Feed'),('disabled','Disabled')]])}</select></div>
-<div><label>Range</label><select name="ADSB_RANGE_NM">{''.join([f'<option value="{v}" {"selected" if adsb.get("ADSB_RANGE_NM","10")==v else ""}>{label}</option>' for v,label in [('10','10'),('25','25'),('50','50'),('100','100'),('150','150'),('200','200'),('250','250'),('default','default')]])}</select></div>
+<div><label>Range (mi)</label><div class="adsb-range-edit-row"><input id="adsbRangeMilesI206" name="ADSB_RANGE_MILES" type="number" min="1" max="288" step="0.1" inputmode="decimal" value="{e(adsb_range_text)}"><button id="adsbRangeAutoI206" class="adsb-range-auto-button{' selected' if adsb_range_mode=='default' else ''}" type="button">Auto</button><input id="adsbRangeModeI206" type="hidden" name="ADSB_RANGE_MODE" value="{e(adsb_range_mode)}"></div><p class="help">Enter 1–288 miles. Auto uses the selected Profile default; editing the field switches back to manual range.</p></div>
 <div><label>Profile</label>{option_select("ADSB_PROFILE", adsb.get("ADSB_PROFILE","all"), (("all", "All"), ("tactical", "Tactical"), ("quiet", "Quiet"), ("mil", "Military"), ("heli", "Helicopters"), ("watch", "Watchlist")), "all")}</div>
+<div class="adsb-filter-shell">
+<div class="adsb-filter-title">Publishing Filters</div>
+<div class="adsb-altitude-grid">
+<label><span>Filter</span><select id="adsbAltitudeModeI203" name="ADSB_FILTER_ALTITUDE_MODE"><option value="all" {'selected' if adsb_alt_mode=='all' else ''}>All</option><option value="above" {'selected' if adsb_alt_mode=='above' else ''}>Above</option><option value="below" {'selected' if adsb_alt_mode=='below' else ''}>Below</option></select></label>
+<label><span>Altitude</span><span class="adsb-altitude-value"><input id="adsbAltitudeValueI203" name="ADSB_FILTER_ALTITUDE_VALUE" type="number" min="0" step="1" inputmode="numeric" value="{e(adsb_alt_value_text)}" {'disabled' if adsb_alt_mode=='all' else ''}><button id="adsbAltitudeUnitI203" class="adsb-unit-button" type="button" {'disabled' if adsb_alt_mode=='all' else ''}>{e(adsb_alt_unit)}</button><input id="adsbAltitudeUnitHiddenI203" type="hidden" name="ADSB_FILTER_ALTITUDE_UNIT" value="{e(adsb_alt_unit)}"></span></label>
+</div>
+<div class="adsb-type-grid">
+{''.join([f'<label class="adsb-type-card {"" if bool_value(adsb.get(key,"true"), True) else "is-off"}" data-adsb-filter-card="{code}"><input id="{field_id}" type="checkbox" {"checked" if bool_value(adsb.get(key,"true"), True) else ""}><span class="adsb-type-badge">{code}</span><span class="adsb-type-name">{label}</span><span class="adsb-type-check">{"✓" if bool_value(adsb.get(key,"true"), True) else "–"}</span><input type="hidden" name="{key}" value="{"true" if bool_value(adsb.get(key,"true"), True) else "false"}"></label>' for field_id,key,code,label in [('adsbFilterCivilI203','ADSB_FILTER_CIVIL','CIV','Civil'),('adsbFilterGovernmentI203','ADSB_FILTER_GOVERNMENT','GOV','Government'),('adsbFilterMilitaryI203','ADSB_FILTER_MILITARY','MIL','Military'),('adsbFilterUnknownI203','ADSB_FILTER_UNKNOWN','UNK','Unknown')]])}
+</div>
+<p class="adsb-filter-help">These controls filter live TAK publication after the selected Profile. Aircraft excluded only by these controls remain eligible for Replay recording when ADS-B Replay recording is enabled.</p>
+</div>
 <div class="adsb-watchlist-row"><div><label>Watchlist</label><textarea class="adsb-watchlist" name="ADSB_WATCHLIST_TEXT">{e(adsb_watchlist_text)}</textarea></div><div class="adsb-watchlist-note">Enter ICAO hex, registration/tail number, callsign/flight number for aircraft. Use one line per aircraft, capitalization does not matter.</div></div>
 </div>
 <div class="nhc-group"><div class="nhc-group-title">Timing</div>
@@ -3125,6 +3590,21 @@ def form_html(token: str, message: str = "", base_url: str = "") -> str:
 <input type="hidden" name="ADSB_CENTER_REFRESH_SECONDS" value="{e(adsb.get('ADSB_CENTER_REFRESH_SECONDS','90'))}">
 </div>
 </div>
+<script>
+(function(){{
+  const mode=document.getElementById('adsbAltitudeModeI203'), value=document.getElementById('adsbAltitudeValueI203'), unit=document.getElementById('adsbAltitudeUnitI203'), hidden=document.getElementById('adsbAltitudeUnitHiddenI203');
+  function syncAltitude(){{const off=!mode||mode.value==='all';if(value)value.disabled=off;if(unit)unit.disabled=off;}}
+  if(mode)mode.addEventListener('change',syncAltitude);
+  if(unit)unit.addEventListener('click',function(){{if(!value||!hidden)return;let n=Number(value.value);if(!Number.isFinite(n)||n<0)n=0;if(hidden.value==='ft'){{value.value=String(Math.round(n*0.3048));hidden.value='m';unit.textContent='m';}}else{{value.value=String(Math.round(n/0.3048));hidden.value='ft';unit.textContent='ft';}}}});
+  document.querySelectorAll('[data-adsb-filter-card]').forEach(function(card){{const cb=card.querySelector('input[type=checkbox]'), hid=card.querySelector('input[type=hidden]'), mark=card.querySelector('.adsb-type-check');if(!cb||!hid)return;function sync(){{hid.value=cb.checked?'true':'false';card.classList.toggle('is-off',!cb.checked);if(mark)mark.textContent=cb.checked?'✓':'–';}}cb.addEventListener('change',sync);sync();}});
+  const rangeInput=document.getElementById('adsbRangeMilesI206'), rangeAuto=document.getElementById('adsbRangeAutoI206'), rangeMode=document.getElementById('adsbRangeModeI206');
+  function syncRangeMode(){{if(rangeAuto&&rangeMode)rangeAuto.classList.toggle('selected',rangeMode.value==='default');}}
+  if(rangeInput)rangeInput.addEventListener('input',function(){{if(rangeMode)rangeMode.value='manual';syncRangeMode();}});
+  if(rangeAuto)rangeAuto.addEventListener('click',function(){{if(!rangeMode)return;rangeMode.value=rangeMode.value==='default'?'manual':'default';syncRangeMode();}});
+  syncRangeMode();
+  syncAltitude();
+}})();
+</script>
 {collapsible_close()}
 {external_sources_card_html(external)}
 
@@ -3147,7 +3627,7 @@ def form_html(token: str, message: str = "", base_url: str = "") -> str:
 
 <div class="card"><button type="submit">Save</button><p class="help">After saving, run <code>sudo tak-gateway validate</code> and <code>sudo tak-gateway test</code> from SSH/terminal.</p></div>
 </form>
-{tak_map_enrollment_card_html(token, base_url)}
+{tak_map_enrollment_card_html(token, base_url, credential_csrf_token=credential_csrf_token)}
 <footer class="release-footer" aria-label="TAK Gateway release information"><span>{e(package_version())}</span><span class="release-divider" aria-hidden="true">◆</span><span>{e(package_iteration())}</span></footer>
 </div>
 <script>
@@ -3516,11 +3996,46 @@ document.addEventListener('DOMContentLoaded', function () {{
     var durationSeconds = Number(item.duration_seconds || 0);
     if (!isFinite(durationSeconds)) durationSeconds = 0;
     return '<div class="replay-period-row' + (selected ? ' selected' : '') + '" data-replay-period-row data-start-utc="' + replayEscapeHtml(item.start_utc || '') + '" data-end-utc="' + replayEscapeHtml(item.end_utc || '') + '" data-custom-start="' + replayEscapeHtml(replayLocalTextToInput(start)) + '" data-custom-end="' + replayEscapeHtml(replayLocalTextToInput(end)) + '" data-duration-seconds="' + replayEscapeHtml(String(durationSeconds)) + '" data-period-label="' + replayEscapeHtml(periodName) + '" data-size-display="' + replayEscapeHtml(sizeDisplay) + '">' +
-      '<label class="replay-period-merge-check" title="Select for merge"><input type="checkbox" class="replay-merge-select" aria-label="Select recording for merge"></label>' +
+      '<label class="replay-period-merge-check" title="Select recording"><input type="checkbox" class="replay-merge-select" aria-label="Select recording"></label>' +
       '<div class="replay-period-main"><strong>' + replayEscapeHtml(periodName) + '</strong><span>' + replayEscapeHtml(start + '–' + end + ' · ' + durationDisplay) + '</span></div>' +
       '<div class="replay-period-right"><div class="replay-period-meta">' + replayEscapeHtml(sizeDisplay) + '</div><div class="replay-period-actions"><button class="replay-period-rename" type="button" aria-label="Rename replay period" title="Rename">✎</button><button class="replay-period-delete-x" type="button" aria-label="Delete replay period" title="Delete">×</button></div></div>' +
       '<div class="replay-period-rename-row"><input class="replay-period-rename-input" maxlength="100" value="' + replayEscapeHtml(periodName) + '" aria-label="Recording name"><button class="replay-period-rename-save" type="button">Save</button><button class="replay-period-rename-cancel" type="button">Cancel</button></div>' +
       '</div>';
+  }}
+  function replayGapSeconds(newer, older) {{
+    var newerStartMs = Date.parse(String((newer || {{}}).start_utc || ''));
+    var olderEndMs = Date.parse(String((older || {{}}).end_utc || ''));
+    if (!isFinite(newerStartMs) || !isFinite(olderEndMs)) return 0;
+    return Math.max(0, Math.round((newerStartMs - olderEndMs) / 1000));
+  }}
+  function replayGapDurationDisplay(totalSeconds) {{
+    var seconds = Math.max(0, Math.round(Number(totalSeconds || 0)));
+    if (!seconds) return '';
+    var parts = [];
+    [[86400,'day','days'],[3600,'hour','hours'],[60,'minute','minutes']].forEach(function(unit) {{
+      var value = Math.floor(seconds / unit[0]);
+      seconds = seconds % unit[0];
+      if (value) parts.push(value + ' ' + (value === 1 ? unit[1] : unit[2]));
+    }});
+    if (seconds || !parts.length) parts.push(seconds + ' ' + (seconds === 1 ? 'second' : 'seconds'));
+    return parts.join(' ');
+  }}
+  function replayGapRowHtml(newer, older) {{
+    var gapSeconds = replayGapSeconds(newer, older);
+    if (!gapSeconds) return '';
+    var label = replayGapDurationDisplay(gapSeconds) + ' gap';
+    return '<div class="replay-period-gap-row" data-replay-gap-row data-gap-seconds="' + replayEscapeHtml(String(gapSeconds)) + '" aria-label="' + replayEscapeHtml(label) + '"><span class="replay-period-gap-label">' + replayEscapeHtml(label) + '</span></div>';
+  }}
+  function replayPeriodListHtml(displayPeriods, selectedIndex) {{
+    var html = [];
+    displayPeriods.forEach(function(item, idx) {{
+      html.push(replayPeriodRowHtml(item, idx === selectedIndex));
+      if (idx + 1 < displayPeriods.length) {{
+        var gapRow = replayGapRowHtml(item, displayPeriods[idx + 1]);
+        if (gapRow) html.push(gapRow);
+      }}
+    }});
+    return html.join('');
   }}
   function bindReplayPeriodRows() {{
     document.querySelectorAll('[data-replay-period-row]').forEach(function (row) {{
@@ -3578,6 +4093,8 @@ document.addEventListener('DOMContentLoaded', function () {{
   var replayIndexMessage = document.getElementById('replayIndexMessage');
   var replayIndexWasRebuilding = false;
   var mergeSelected = document.getElementById('replayMergeSelected');
+  var deleteSelected = document.getElementById('replayDeleteSelected');
+  var selectAllButton = document.getElementById('replaySelectAll');
   var mergeSelection = document.getElementById('replayMergeSelection');
   var mergeMessage = document.getElementById('replayMergeMessage');
   function setReplayIndexMessage(text, isError) {{
@@ -3614,6 +4131,80 @@ document.addEventListener('DOMContentLoaded', function () {{
     }}
     replayIndexWasRebuilding = rebuilding;
   }}
+  function replayIndexUiState(stateValue, ready, running, progress) {{
+    var stateName = String(stateValue || 'unknown').trim().toLowerCase();
+    if (ready || stateName === 'ready' || stateName === 'ready-with-warnings') return {{label:'READY', cls:'ready'}};
+    if (stateName === 'extending' || stateName === 'pruning') return {{label:stateName.toUpperCase(), cls:'working'}};
+    if (running || stateName === 'queued' || stateName === 'rebuilding' || stateName === 'updating') {{
+      var pct = Number(progress || 0);
+      return {{label:'REBUILDING' + (pct > 0 ? ' · ' + pct.toFixed(1) + '%' : ''), cls:'working'}};
+    }}
+    if (stateName === 'coverage-gap') return {{label:'COVERAGE GAP', cls:'error'}};
+    if (stateName === 'error' || stateName === 'failed' || stateName === 'repair-required') return {{label:'ERROR', cls:'error'}};
+    if (stateName === 'missing' || stateName === 'not-built' || stateName === 'not_built') return {{label:'NOT BUILT', cls:'missing'}};
+    return {{label:(stateName.replace(/_/g, ' ').toUpperCase() || 'UNKNOWN'), cls:'missing'}};
+  }}
+  function replayFormatCount(value) {{
+    var n = Number(value || 0);
+    if (!isFinite(n)) n = 0;
+    return Math.max(0, Math.round(n)).toLocaleString();
+  }}
+  function replayFormatStatusTime(value) {{
+    if (!value) return '—';
+    var d = new Date(value);
+    if (!isFinite(d.getTime())) return String(value);
+    return d.toLocaleString([], {{year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'}});
+  }}
+  function replayApplyIndexStateElement(id, state) {{
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = state.label;
+    el.classList.remove('ready','working','error','missing');
+    el.classList.add(state.cls);
+  }}
+  function applyReplayMaintenanceStatus(status) {{
+    status = status || {{}};
+    var indexStatus = status.period_index || {{}};
+    var maintenance = status.maintenance || {{}};
+    var search = maintenance.search_index || {{}};
+    var checkpoints = maintenance.state_checkpoints || {{}};
+    var periodProgress = Number(indexStatus.rebuild_progress_percent || 0);
+    replayApplyIndexStateElement('replayPeriodIndexState', replayIndexUiState(indexStatus.state, !!indexStatus.ready, !!indexStatus.rebuild_in_progress, periodProgress));
+
+    var searchProgress = Math.max(0, Math.min(100, Number(search.progress_percent || 0)));
+    var searchState = replayIndexUiState(search.state, !!search.ready, !!search.running, searchProgress);
+    replayApplyIndexStateElement('replaySearchIndexState', searchState);
+    var searchProgressEl = document.getElementById('replaySearchIndexProgress');
+    var searchProgressFill = document.getElementById('replaySearchIndexProgressFill');
+    var searchDetail = document.getElementById('replaySearchIndexDetail');
+    if (searchProgressEl) searchProgressEl.classList.toggle('show', searchState.cls === 'working');
+    if (searchProgressFill) searchProgressFill.style.width = searchProgress.toFixed(1) + '%';
+    if (searchDetail) searchDetail.classList.toggle('show', searchState.cls === 'working');
+    var chunkText = document.getElementById('replaySearchIndexChunkText');
+    var identityText = document.getElementById('replaySearchIndexIdentityText');
+    if (chunkText) chunkText.textContent = replayFormatCount(search.chunk_count) + ' / ' + replayFormatCount(search.total_chunk_count || indexStatus.chunk_count) + ' chunks';
+    if (identityText) identityText.textContent = replayFormatCount(search.identity_count) + ' identities';
+    var aliasCount = document.getElementById('replaySearchAliasCount');
+    if (aliasCount) aliasCount.textContent = replayFormatCount(search.alias_count);
+    var lastSuccessful = document.getElementById('replaySearchLastSuccessful');
+    if (lastSuccessful) lastSuccessful.textContent = replayFormatStatusTime(search.last_successful_at);
+
+    var checkpointProgress = Math.max(0, Math.min(100, Number(checkpoints.progress_percent || 0)));
+    var checkpointState = replayIndexUiState(checkpoints.state, !!checkpoints.ready, !!checkpoints.running, checkpointProgress);
+    replayApplyIndexStateElement('replayStateCheckpointState', checkpointState);
+    var checkpointProgressEl = document.getElementById('replayStateCheckpointProgress');
+    var checkpointProgressFill = document.getElementById('replayStateCheckpointProgressFill');
+    var checkpointDetail = document.getElementById('replayStateCheckpointDetail');
+    var checkpointRebuilding = String(checkpoints.state || '').toLowerCase() === 'rebuilding' || String(checkpoints.state || '').toLowerCase() === 'queued';
+    if (checkpointProgressEl) checkpointProgressEl.classList.toggle('show', checkpointRebuilding);
+    if (checkpointProgressFill) checkpointProgressFill.style.width = checkpointProgress.toFixed(1) + '%';
+    if (checkpointDetail) checkpointDetail.classList.toggle('show', checkpointState.cls === 'working' || checkpointRebuilding);
+    var checkpointCount = document.getElementById('replayStateCheckpointCountText');
+    if (checkpointCount) checkpointCount.textContent = replayFormatCount(checkpoints.checkpoint_count) + ' checkpoints';
+    var checkpointMessage = document.getElementById('replayStateCheckpointMessage');
+    if (checkpointMessage) checkpointMessage.textContent = checkpoints.message || '';
+  }}
+
   function setReplayMergeMessage(text, isError) {{
     if (!mergeMessage) return;
     mergeMessage.textContent = text || '';
@@ -3622,16 +4213,54 @@ document.addEventListener('DOMContentLoaded', function () {{
     mergeMessage.style.background = isError ? 'rgba(80,17,17,.20)' : 'rgba(57,255,136,.08)';
     mergeMessage.style.color = isError ? '#ffdada' : '#caffda';
   }}
+  function replayReadJsonResponse(response, actionLabel) {{
+    return response.text().then(function(text) {{
+      var data = null;
+      try {{ data = JSON.parse(text); }}
+      catch (err) {{
+        throw new Error((actionLabel || 'Replay request') + ' returned HTTP ' + response.status + ' instead of JSON.');
+      }}
+      if (!response.ok) throw new Error((data && (data.error || data.message)) || ((actionLabel || 'Replay request') + ' failed with HTTP ' + response.status + '.'));
+      return data;
+    }});
+  }}
   function replayMergeRows() {{
     return Array.prototype.slice.call(document.querySelectorAll('[data-replay-period-row]')).filter(function(r){{var c=r.querySelector('.replay-merge-select'); return c && c.checked;}});
   }}
+  function replaySelectableRows() {{
+    return Array.prototype.slice.call(document.querySelectorAll('[data-replay-period-row]')).filter(function(r){{return !!r.querySelector('.replay-merge-select');}});
+  }}
   function updateReplayMergeSelection() {{
     var rows = replayMergeRows();
-    if (mergeSelection) mergeSelection.textContent = rows.length === 2 ? '2 recordings selected' : (rows.length === 1 ? '1 recording selected' : 'Select two adjacent recordings to merge.');
+    var allRows = replaySelectableRows();
+    if (mergeSelection) mergeSelection.textContent = rows.length ? (rows.length + (rows.length === 1 ? ' recording selected' : ' recordings selected')) : 'Select recordings for delete or merge.';
     if (mergeSelected) mergeSelected.disabled = rows.length !== 2;
+    if (deleteSelected) deleteSelected.disabled = rows.length === 0;
+    if (selectAllButton) selectAllButton.textContent = allRows.length > 0 && rows.length === allRows.length ? 'Clear All' : 'Select All';
     if (rows.length <= 2) setReplayMergeMessage('', false);
   }}
   document.addEventListener('change', function(ev) {{ if (ev.target && ev.target.classList && ev.target.classList.contains('replay-merge-select')) updateReplayMergeSelection(); }});
+  if (selectAllButton) selectAllButton.addEventListener('click', function () {{
+    var allRows = replaySelectableRows();
+    var selectedRows = replayMergeRows();
+    var select = !(allRows.length > 0 && selectedRows.length === allRows.length);
+    allRows.forEach(function(row) {{ var c=row.querySelector('.replay-merge-select'); if(c)c.checked=select; }});
+    updateReplayMergeSelection();
+  }});
+  if (deleteSelected) deleteSelected.addEventListener('click', function () {{
+    var rows = replayMergeRows();
+    if (!rows.length) return;
+    var noun = rows.length === 1 ? 'entry' : 'entries';
+    if (!window.confirm('Delete ' + rows.length + ' selected Replay ' + noun + '? This permanently removes their recorded chunks and cannot be undone.')) return;
+    deleteSelected.disabled = true;
+    var ranges = rows.map(function(row) {{ return {{start:row.getAttribute('data-start-utc')||'', end:row.getAttribute('data-end-utc')||''}}; }});
+    var p = new URLSearchParams(); p.set('token', setupToken); p.set('ranges', JSON.stringify(ranges));
+    fetch('/replay-delete-periods', {{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:p.toString()}})
+      .then(function(r){{return replayReadJsonResponse(r, 'Replay delete');}})
+      .then(function(d){{if(!d.ok) throw new Error(d.error||'Delete failed.'); setReplayMergeMessage((d.entries_removed||rows.length) + ' Replay ' + noun + ' deleted.', false); showAutoApplyToast('Selected Replay entries deleted.'); replayLastPeriodsSignature=''; if(window.requestReplayRefresh) window.requestReplayRefresh(true);}})
+      .catch(function(e){{setReplayMergeMessage(e.message||'Delete failed.',true);}})
+      .finally(function(){{updateReplayMergeSelection();}});
+  }});
   updateReplayMergeSelection();
   if (mergeSelected) mergeSelected.addEventListener('click', function () {{
     var rows = replayMergeRows();
@@ -3822,7 +4451,7 @@ document.addEventListener('DOMContentLoaded', function () {{
     if (previousSelected) {{
       displayPeriods.forEach(function (item, idx) {{ if (String(item.start_utc || '') === previousSelected) selectedIndex = idx; }});
     }}
-    replayPeriodList.innerHTML = displayPeriods.map(function (item, idx) {{ return replayPeriodRowHtml(item, idx === selectedIndex); }}).join('');
+    replayPeriodList.innerHTML = replayPeriodListHtml(displayPeriods, selectedIndex);
     bindReplayPeriodRows();
     replayPeriodList.querySelectorAll('[data-replay-period-row]').forEach(function (row) {{
       var rowStart = row.getAttribute('data-start-utc') || '';
@@ -3876,6 +4505,7 @@ document.addEventListener('DOMContentLoaded', function () {{
     applyReplayPeriods(status);
     applyReplayProgress(status);
     applyReplayIndexStatus(status.period_index || {{}});
+    applyReplayMaintenanceStatus(status);
   }}
   var replayStatusTimer = null;
   var replayStatusBusy = false;
@@ -3890,6 +4520,10 @@ document.addEventListener('DOMContentLoaded', function () {{
     var st = status || replayLastStatus || {{}};
     if (!!st.playback_active || !!(st.playback_state && st.playback_state.active)) return 1000;
     if (st.period_index && (st.period_index.rebuild_in_progress || st.period_index.state === 'rebuilding')) return 1000;
+    var maintenance = st.maintenance || {{}};
+    var search = maintenance.search_index || {{}};
+    var checkpoints = maintenance.state_checkpoints || {{}};
+    if (search.running || search.state === 'queued' || search.state === 'rebuilding' || checkpoints.running || checkpoints.state === 'queued' || checkpoints.state === 'rebuilding') return 1000;
     if (!!st.recording_enabled) return 5000;
     return 15000;
   }}
@@ -4874,7 +5508,7 @@ class TakGatewayThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "tak-gateway-setup/19.0-i192"
+    server_version = "tak-gateway-setup/20.0-i211"
 
     def safe_write(self, raw: bytes) -> bool:
         """Write a response body without logging expected browser disconnects."""
@@ -4976,16 +5610,18 @@ class Handler(BaseHTTPRequestHandler):
         return public_base_url(self.headers.get("Host", ""))
 
     def direct_plain_http_request(self) -> bool:
-        """Return True for a non-loopback client that reached port 8090 directly."""
+        """Return True for a non-loopback client that reached port 8090 directly.
+
+        Never trust proxy-identification headers on a non-loopback connection:
+        they are attacker-controlled on the open basemap/data HTTP listener.
+        """
         if not (web_auth_complete() and SETUP_FRONTEND == "nginx"):
             return False
         try:
             remote_ip = str(self.client_address[0] or "")
         except Exception:
             remote_ip = ""
-        if remote_ip in ("127.0.0.1", "::1"):
-            return False
-        return self.headers.get("X-TAKGW-Secure-Proxy", "") != "1"
+        return remote_ip not in ("127.0.0.1", "::1")
 
     @staticmethod
     def public_basemap_path(path: str) -> bool:
@@ -4997,8 +5633,18 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def reject_nonpublic_direct_http(self, path: str) -> bool:
-        """Block direct port-8090 access to every non-basemap endpoint."""
-        if self.direct_plain_http_request() and not self.public_basemap_path(path):
+        """Allow only basemaps and explicit LAN-only Gateway Data GETs on 8090."""
+        if self.direct_plain_http_request():
+            if self.public_basemap_path(path):
+                return False
+            if (
+                self.command == "GET"
+                and path in GATEWAY_DATA_READ_PATHS
+                and gateway_data_lan_read_enabled()
+                and not auth_security_policy()["gateway_data"]
+                and gateway_data_trusted_address(self.client_address[0])
+            ):
+                return False
             self.send_html("<h1>Not found</h1>", 404)
             return True
         return False
@@ -5055,60 +5701,83 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         return ""
 
-    def secure_client_cert_ok(self) -> bool:
-        """Validate the Web GUI client certificate.
+    def credential_csrf_token(self) -> str:
+        """Return an unpredictable token bound to this valid Web Portal session.
 
-        In v101, nginx is the secure frontend on port 9443 and proxies to the
-        setup-web backend on 127.0.0.1:8090. nginx performs the TLS client
-        certificate verification, then forwards verification details in headers.
-        Direct TLS remains supported as a fallback for development/recovery.
+        The bootstrap setup PIN is not a CSRF token and can change whenever the
+        setup service restarts. Only authenticated Linux admins may receive this
+        token; a missing/expired session always produces an empty value.
         """
-        common_name = ""
+        if not self.session_user():
+            return ""
         try:
-            remote_ip = str(self.client_address[0])
+            jar = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            item = jar.get("takgw_session")
+            sid = item.value if item else ""
+            record = AUTH_SESSIONS.get(sid) if sid else None
+            return str(record.get("credential_csrf") or "") if record else ""
         except Exception:
-            remote_ip = ""
-        from_proxy = remote_ip in ("127.0.0.1", "::1") and self.headers.get("X-TAKGW-Secure-Proxy", "") == "1"
+            return ""
+
+    def _verified_client_identity(self) -> tuple[str, str]:
+        """Return (CN, SHA1 fingerprint) ONLY after frontend TLS verification.
+
+        Do not trust forwarded cert headers from an untrusted direct connection.
+        """
+        try:
+            peer_ip = str(self.client_address[0])
+        except Exception:
+            peer_ip = ""
+        from_proxy = peer_ip in ("127.0.0.1", "::1") and self.headers.get("X-TAKGW-Secure-Proxy", "") == "1"
         if from_proxy:
             if self.headers.get("X-SSL-Client-Verify", "").upper() != "SUCCESS":
-                return False
+                return "", ""
             dn = self.headers.get("X-SSL-Client-S-DN", "")
-            try:
-                import re
-                match = re.search(r"(?:^|[,/])CN=([^,/]+)", dn)
-                if match:
-                    common_name = match.group(1).strip()
-            except Exception:
-                common_name = ""
-        else:
-            try:
-                peer = self.connection.getpeercert()
-            except Exception:
-                return False
-            if not peer:
-                return False
-            try:
-                for rdn in peer.get("subject", ()) or ():
-                    for key, value in rdn:
-                        if str(key).lower() == "commonname":
-                            common_name = str(value or "").strip()
-                            break
-                    if common_name:
-                        break
-            except Exception:
-                common_name = ""
-        if not common_name:
-            return True
+            m = re.search(r"(?:^|[,/])CN=([^,/]+)", dn)
+            cn = m.group(1).strip() if m else ""
+            return cn, str(self.headers.get("X-SSL-Client-Fingerprint") or "").strip()
         try:
-            active = {str(item.get("name") or "").strip() for item in auth_list_client_certs() if not item.get("revoked")}
-            active.discard("")
-            return common_name in active if active else True
+            peer = self.connection.getpeercert()
+            der = self.connection.getpeercert(binary_form=True)
         except Exception:
-            return True
+            return "", ""
+        if not peer or not der:
+            return "", ""
+        cn = ""
+        for rdn in peer.get("subject", ()) or ():
+            for key, value in rdn:
+                if str(key).lower() == "commonname":
+                    cn = str(value or "").strip()
+                    break
+            if cn:
+                break
+        return cn, hashlib.sha1(der).hexdigest().upper()
+
+    def secure_client_cert_ok(self) -> bool:
+        cn, fingerprint = self._verified_client_identity()
+        if not cn or not fingerprint:
+            return False
+        norm_fp = re.sub(r"[^0-9A-Fa-f]", "", fingerprint).upper()
+        for item in auth_list_client_certs():
+            if item.get("revoked"):
+                continue
+            stored = (str(item.get("fingerprint_sha1") or ""), str(item.get("fingerprint_sha256") or ""))
+            known = {re.sub(r"[^0-9A-Fa-f]", "", x).upper() for x in stored if x}
+            # Web-portal client certificates issued in i208 stored SHA-256, but
+            # nginx forwards SHA-1. Derive SHA-1 from the retained public CRT.
+            crt_path = str(item.get("certificate") or "")
+            if crt_path and Path(crt_path).is_file():
+                from tak_gateway_auth import cert_fingerprint
+                existing_sha1 = re.sub(r"[^0-9A-Fa-f]", "", cert_fingerprint(Path(crt_path), "sha1")).upper()
+                if existing_sha1:
+                    known.add(existing_sha1)
+            if norm_fp in known:
+                return True
+        return False
 
     def authorized(self, token: str) -> bool:
         if web_auth_complete():
-            return bool(self.secure_client_cert_ok() and self.session_user())
+            return bool(self.session_user() and (not auth_security_policy()["web_portal"] or self.secure_client_cert_ok()))
         real = get_token()
         return bool(real and token and token == real)
 
@@ -5177,86 +5846,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def replay_api_client_cert_ok(self) -> bool:
-        common_name = ""
-        fingerprint = ""
-        try:
-            remote_ip = str(self.client_address[0])
-        except Exception:
-            remote_ip = ""
-        from_proxy = remote_ip in ("127.0.0.1", "::1") and self.headers.get("X-TAKGW-Secure-Proxy", "") == "1"
-        if from_proxy:
-            if self.headers.get("X-SSL-Client-Verify", "").upper() != "SUCCESS":
-                return False
-            fingerprint = str(self.headers.get("X-SSL-Client-Fingerprint") or "").strip()
-            dn = self.headers.get("X-SSL-Client-S-DN", "")
-            try:
-                import re
-                match = re.search(r"(?:^|[,/])CN=([^,/]+)", dn)
-                if match:
-                    common_name = match.group(1).strip()
-            except Exception:
-                common_name = ""
-        else:
-            try:
-                peer = self.connection.getpeercert()
-            except Exception:
-                peer = None
-            if not peer:
-                return False
-            try:
-                for rdn in peer.get("subject", ()) or ():
-                    for key, value in rdn:
-                        if str(key).lower() == "commonname":
-                            common_name = str(value or "").strip()
-                            break
-                    if common_name:
-                        break
-            except Exception:
-                common_name = ""
-        return bool(auth_replay_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_tak_map_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_controller_client_authorized(fingerprint=fingerprint, common_name=common_name))
+        common_name, fingerprint = self._verified_client_identity()
+        if not fingerprint:
+            return False
+        return bool(auth_replay_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_tak_map_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_controller_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_tak_rig_client_authorized(fingerprint=fingerprint, common_name=common_name))
 
     def gateway_data_api_client_cert_ok(self) -> bool:
-        # Reuse the existing account-less Replay certificate, but keep this
-        # read-only API scoped to Replay-enrolled TAK Map clients only.
-        common_name = ""
-        fingerprint = ""
-        try:
-            remote_ip = str(self.client_address[0])
-        except Exception:
-            remote_ip = ""
-        from_proxy = remote_ip in ("127.0.0.1", "::1") and self.headers.get("X-TAKGW-Secure-Proxy", "") == "1"
-        if from_proxy:
-            if self.headers.get("X-SSL-Client-Verify", "").upper() != "SUCCESS":
-                return False
-            fingerprint = str(self.headers.get("X-SSL-Client-Fingerprint") or "").strip()
-            dn = self.headers.get("X-SSL-Client-S-DN", "")
-            try:
-                import re
-                match = re.search(r"(?:^|[,/])CN=([^,/]+)", dn)
-                if match:
-                    common_name = match.group(1).strip()
-            except Exception:
-                common_name = ""
-        else:
-            try:
-                peer = self.connection.getpeercert()
-            except Exception:
-                peer = None
-            if not peer:
-                return False
-            try:
-                for rdn in peer.get("subject", ()) or ():
-                    for key, value in rdn:
-                        if str(key).lower() == "commonname":
-                            common_name = str(value or "").strip()
-                            break
-                    if common_name:
-                        break
-            except Exception:
-                common_name = ""
-        return bool(auth_replay_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_tak_map_client_authorized(fingerprint=fingerprint, common_name=common_name))
+        common_name, fingerprint = self._verified_client_identity()
+        if not fingerprint:
+            return False
+        return bool(auth_replay_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_tak_map_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_controller_client_authorized(fingerprint=fingerprint, common_name=common_name) or auth_tak_rig_client_authorized(fingerprint=fingerprint, common_name=common_name))
 
-    def gateway_data_snapshot_payload(self, since_revision: int = 0) -> dict:
+    def gateway_data_api_access_mode(self, path: str) -> str:
+        """Authorize read-only Gateway Data via mTLS or a trusted LAN.
+
+        The proxy-provided X-Real-IP is trusted ONLY for a loopback-origin
+        nginx request with an explicit route marker. Direct HTTP uses the
+        socket peer address and never trusts forwarded identity headers.
+        """
+        if path not in GATEWAY_DATA_READ_PATHS or self.command != "GET":
+            return ""
+        if self.gateway_data_api_client_cert_ok():
+            return "client-certificate"
+        if auth_security_policy()["gateway_data"] or not gateway_data_lan_read_enabled():
+            return ""
+        try:
+            peer = str(self.client_address[0] or "")
+        except Exception:
+            return ""
+        if peer in ("127.0.0.1", "::1"):
+            if (
+                self.headers.get("X-TAKGW-Secure-Proxy") == "1"
+                and self.headers.get("X-TAKGW-Gateway-Data-Read") == "1"
+                and gateway_data_trusted_address(self.headers.get("X-Real-IP", ""))
+            ):
+                return "lan-https"
+            return ""
+        if self.direct_plain_http_request() and gateway_data_trusted_address(peer):
+            return "lan-http"
+        return ""
+
+    def gateway_data_snapshot_payload(self, since_revision: int = 0, access_mode: str = "client-certificate") -> dict:
         try:
             data = json.loads(EXTERNAL_SNAPSHOT_FILE.read_text(errors="replace")) if EXTERNAL_SNAPSHOT_FILE.exists() else {}
         except Exception:
@@ -5312,24 +5942,27 @@ class Handler(BaseHTTPRequestHandler):
             "source_registry": data.get("source_registry") if isinstance(data.get("source_registry"), dict) else {"dynamic_source_discovery": True, "dynamic_source_prefix": "source_extension:"},
             "objects": objects,
             "deleted_uids": deleted_uids,
-            "auth": "client-certificate",
+            "auth": "client-certificate" if access_mode == "client-certificate" else "none",
+            "access_mode": access_mode,
             "scope": "gateway-data-read",
         }
 
     def handle_gateway_data_api(self, parsed) -> None:
         path = parsed.path
-        if not self.gateway_data_api_client_cert_ok():
-            self.send_replay_api_json({"ok": False, "error": "Gateway Data API client certificate required or not authorized.", "auth": "client-certificate", "scope": "gateway-data-read"}, 403)
+        access_mode = self.gateway_data_api_access_mode(path)
+        if not access_mode:
+            self.send_replay_api_json({"ok": False, "error": "Gateway Data API read access denied.", "scope": "gateway-data-read"}, 403)
             return
+        auth_mode = "client-certificate" if access_mode == "client-certificate" else "none"
         try:
             if path == "/api/external-sources/v1/health":
-                self.send_replay_api_json({"ok": True, "service": "tak-gateway-data-api", "api_version": "gateway-data-v1", "gateway_version": package_version(), "gateway_iteration": package_iteration(), "auth": "client-certificate", "scope": "gateway-data-read"})
+                self.send_replay_api_json({"ok": True, "service": "tak-gateway-data-api", "api_version": "gateway-data-v1", "gateway_version": package_version(), "gateway_iteration": package_iteration(), "auth": auth_mode, "access_mode": access_mode, "scope": "gateway-data-read"})
                 return
             if path == "/api/external-sources/v1/capabilities":
                 snapshot = read_json_file(EXTERNAL_SNAPSHOT_FILE, {})
                 source_rows = snapshot.get("sources") if isinstance(snapshot, dict) and isinstance(snapshot.get("sources"), dict) else {}
                 dynamic_sources = sorted(key for key, row in source_rows.items() if isinstance(row, dict) and row.get("dynamic"))
-                self.send_replay_api_json({"ok": True, "api_version": "gateway-data-v1", "features": {"snapshot": True, "incremental_revisions": True, "manual_snapshot_refresh": True, "upstream_refresh": False, "geojson": True, "accurate_cot_geometry": True, "full_snapshot_tombstones": True, "logical_source_counts": True, "nhc_forecast_hour_metadata": True, "dynamic_source_discovery": True, "source_extension_registry": True, "zero_object_source_rows": True}, "sources": ["usgs_earthquakes", "nws_alerts", "nifc_fire_perimeters", "nasa_firms", "nhc_tropical", "ais_vessels"], "dynamic_sources": dynamic_sources, "dynamic_source_prefix": "source_extension:", "auth": "client-certificate", "scope": "gateway-data-read"})
+                self.send_replay_api_json({"ok": True, "api_version": "gateway-data-v1", "features": {"snapshot": True, "incremental_revisions": True, "manual_snapshot_refresh": True, "upstream_refresh": False, "geojson": True, "accurate_cot_geometry": True, "full_snapshot_tombstones": True, "logical_source_counts": True, "nhc_forecast_hour_metadata": True, "dynamic_source_discovery": True, "source_extension_registry": True, "zero_object_source_rows": True}, "sources": ["usgs_earthquakes", "nws_alerts", "nifc_fire_perimeters", "nasa_firms", "nhc_tropical", "ais_vessels"], "dynamic_sources": dynamic_sources, "dynamic_source_prefix": "source_extension:", "auth": auth_mode, "access_mode": access_mode, "scope": "gateway-data-read"})
                 return
             if path == "/api/external-sources/v1/snapshot":
                 qs = parse_qs(parsed.query)
@@ -5337,16 +5970,33 @@ class Handler(BaseHTTPRequestHandler):
                     since = max(0, int((qs.get("since_revision") or ["0"])[0] or 0))
                 except Exception:
                     since = 0
-                self.send_replay_api_json(self.gateway_data_snapshot_payload(since))
+                self.send_replay_api_json(self.gateway_data_snapshot_payload(since, access_mode))
                 return
             self.send_replay_api_json({"ok": False, "error": "Gateway Data API endpoint not found."}, 404)
         except Exception as exc:
             self.send_replay_api_json({"ok": False, "error": str(exc)}, 500)
 
+    def trusted_nginx_client(self) -> bool:
+        """Only trust remote identity headers supplied on the local nginx hop."""
+        return (str(self.client_address[0]) in ("127.0.0.1", "::1")
+                and self.headers.get("X-TAKGW-Secure-Proxy") == "1"
+                and self.headers.get("X-Forwarded-Proto", "").lower() == "https")
+
+    def replay_api_access_mode(self) -> str:
+        if self.replay_api_client_cert_ok():
+            return "client-certificate"
+        if auth_security_policy()["replay_api"]:
+            return ""
+        if (self.command == "GET" and self.trusted_nginx_client()
+                and gateway_data_trusted_address(self.headers.get("X-Real-IP", ""))):
+            return "trusted-network"
+        return ""
+
     def handle_replay_api(self, parsed) -> None:
         path = parsed.path
-        if not self.replay_api_client_cert_ok():
-            self.send_replay_api_json({"ok": False, "error": "Replay API client certificate required or not authorized.", "auth": "client-certificate", "scope": "replay-read"}, 403)
+        access_mode = self.replay_api_access_mode()
+        if not access_mode:
+            self.send_replay_api_json({"ok": False, "error": "Replay API read access denied.", "scope": "replay-read"}, 403)
             return
         qs = parse_qs(parsed.query)
         try:
@@ -5355,7 +6005,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "service": "tak-gateway-replay-api",
                     "api_version": "replay-v1",
-                    "auth": "client-certificate",
+                    "auth": "client-certificate" if access_mode == "client-certificate" else "none",
+                    "access_mode": access_mode,
                     "scope": "replay-read",
                     "gateway_version": package_version(),
                     "gateway_iteration": package_iteration(),
@@ -5375,9 +6026,14 @@ class Handler(BaseHTTPRequestHandler):
                         "client_side_rendering": True,
                         "ots_write_back": False,
                         "period_index": True,
+                        "search": True,
+                        "state_at_time": True,
+                        "state_checkpoint_interval_seconds": 900,
+                        "search_fields": ["flight","icao","registration","owner_operator","aircraft_type","aircraft_model","eud_callsign","eud_uid","vessel_name","ais_callsign"],
                     },
                     "sources": sorted(REPLAY_SOURCE_KEYS.keys()),
-                    "auth": "client-certificate",
+                    "auth": "client-certificate" if access_mode == "client-certificate" else "none",
+                    "access_mode": access_mode,
                     "scope": "replay-read",
                 })
                 return
@@ -5396,6 +6052,24 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_replay_api_json(meta, 404)
                     return
                 self.send_replay_api_chunk(raw, meta)
+                return
+            if path == "/api/replay/v1/search":
+                period_id = (qs.get("period_id") or [""])[0]
+                query = (qs.get("q") or [""])[0]
+                try:
+                    limit = int((qs.get("limit") or ["50"])[0])
+                except Exception:
+                    limit = 50
+                payload = replay_api_search(period_id, query, limit=limit)
+                status_code = 200 if payload.get("ok") else (503 if payload.get("rebuilding") else 400)
+                self.send_replay_api_json(payload, status_code)
+                return
+            if path == "/api/replay/v1/state":
+                period_id = (qs.get("period_id") or [""])[0]
+                at = (qs.get("at") or [""])[0]
+                payload = replay_api_state(period_id, at)
+                status_code = 200 if payload.get("ok") else (503 if payload.get("rebuilding") else 400)
+                self.send_replay_api_json(payload, status_code)
                 return
             if path == "/api/replay/v1/events":
                 start = replay_parse_time_input((qs.get("start") or [""])[0])
@@ -5417,24 +6091,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_replay_api_json({"ok": False, "error": str(exc)}, 500)
 
     def controller_api_client_cert_ok(self) -> bool:
-        common_name = ""; fingerprint = ""
-        try: remote_ip = str(self.client_address[0])
-        except Exception: remote_ip = ""
-        from_proxy = remote_ip in ("127.0.0.1", "::1") and self.headers.get("X-TAKGW-Secure-Proxy", "") == "1"
-        if from_proxy:
-            if self.headers.get("X-SSL-Client-Verify", "").upper() != "SUCCESS": return False
-            fingerprint = str(self.headers.get("X-SSL-Client-Fingerprint") or "").strip()
-            match = re.search(r"(?:^|[,/])CN=([^,/]+)", self.headers.get("X-SSL-Client-S-DN", ""))
-            common_name = match.group(1).strip() if match else ""
-        else:
-            try: peer = self.connection.getpeercert()
-            except Exception: peer = None
-            if not peer: return False
-            for rdn in peer.get("subject", ()) or ():
-                for key, value in rdn:
-                    if str(key).lower() == "commonname": common_name = str(value or "").strip(); break
-                if common_name: break
+        common_name, fingerprint = self._verified_client_identity()
+        if not fingerprint:
+            return False
         return bool(auth_controller_client_authorized(fingerprint=fingerprint, common_name=common_name))
+
+    def controller_api_access_mode(self) -> str:
+        if self.controller_api_client_cert_ok():
+            return "client-certificate"
+        if (not auth_security_policy()["controller_api"] and self.trusted_nginx_client()
+                and self.session_user()):
+            return "webgui-session"
+        return ""
 
     def read_controller_json(self) -> dict:
         try: length = int(self.headers.get("Content-Length", "0") or 0)
@@ -5450,8 +6118,8 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "api_version": "controller-v1", "recording": recording_session_status(), "replay": replay_status_summary(), "worker_running": replay_worker_running(), "gateway_version": package_version()}
 
     def handle_controller_api_get(self, parsed) -> None:
-        if not self.controller_api_client_cert_ok():
-            self.send_replay_api_json({"ok": False, "error": "Controller API client certificate required or not authorized.", "auth": "client-certificate", "scope": "replay-control"}, 403); return
+        if not self.controller_api_access_mode():
+            self.send_replay_api_json({"ok": False, "error": "Controller API requires an authorized certificate or a permitted Web GUI administrator session.", "scope": "replay-control"}, 403); return
         path = parsed.path
         try:
             if path == "/api/controller/v1/health":
@@ -5465,8 +6133,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_replay_api_json({"ok": False, "error": str(exc)}, 500)
 
     def handle_controller_api_post(self, parsed) -> None:
-        if not self.controller_api_client_cert_ok():
-            self.send_replay_api_json({"ok": False, "error": "Controller API client certificate required or not authorized.", "auth": "client-certificate", "scope": "replay-control"}, 403); return
+        if not self.controller_api_access_mode():
+            self.send_replay_api_json({"ok": False, "error": "Controller API requires an authorized certificate or a permitted Web GUI administrator session.", "scope": "replay-control"}, 403); return
         try:
             data = self.read_controller_json(); path = parsed.path
             if path == "/api/controller/v1/recording/start":
@@ -5698,7 +6366,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if web_auth_complete() and not (path.startswith("/tiles/") or path.startswith("/basemaps/")):
-            if not self.secure_client_cert_ok():
+            if auth_security_policy()["web_portal"] and not self.secure_client_cert_ok():
                 self.send_html("<h1>Client certificate required</h1><p>Install a trusted TAK Gateway Web GUI client certificate, then connect over the secure Web GUI URL.</p>", 403)
                 return
             if path == "/login":
@@ -5923,7 +6591,10 @@ class Handler(BaseHTTPRequestHandler):
             host = (qs.get("host") or [""])[0]
             self.send_html(ots_cert_form_html(token, host=host))
             return
-        self.send_html(form_html(token, base_url=self.request_base_url()))
+        self.send_html(form_html(
+            token, base_url=self.request_base_url(),
+            credential_csrf_token=self.credential_csrf_token() if web_auth_complete() else "",
+        ))
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -5936,7 +6607,7 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_controller_api_post(parsed)
             return
         parsed = urlparse(self.path)
-        if parsed.path not in ("/login", "/setup", "/setup/", "/cert-assistant", "/ots-cert-run", "/ots-test", "/basemaps-add-file", "/basemaps-add-url", "/basemaps-delete", "/basemaps-push", "/replay-start", "/replay-stop", "/replay-pause", "/replay-resume", "/replay-back", "/replay-seek", "/replay-clear", "/replay-delete-period", "/replay-rename-period", "/replay-merge-periods", "/replay-rebuild-index", "/setup-ui-state", "/toggle-apply", "/auth-create-client-cert", "/auth-ack-recovery", "/replay-enrollment-configure", "/tak-map-enrollment-configure"):
+        if parsed.path not in ("/login", "/setup", "/setup/", "/cert-assistant", "/ots-cert-run", "/ots-test", "/basemaps-add-file", "/basemaps-add-url", "/basemaps-delete", "/basemaps-push", "/replay-start", "/replay-stop", "/replay-pause", "/replay-resume", "/replay-back", "/replay-seek", "/replay-clear", "/replay-delete-period", "/replay-delete-periods", "/replay-rename-period", "/replay-merge-periods", "/replay-rebuild-index", "/setup-ui-state", "/toggle-apply", "/auth-create-client-cert", "/auth-ack-recovery", "/replay-enrollment-configure", "/tak-map-enrollment-configure", "/security-policy-save", "/tak-rig-cert-create", "/security-cert-revoke"):
             self.send_html("<h1>Not found</h1>", 404)
             return
         fields, files = parse_post_form(self)
@@ -5944,10 +6615,17 @@ class Handler(BaseHTTPRequestHandler):
             if not web_auth_complete():
                 self.send_redirect("/setup/")
                 return
-            if not self.secure_client_cert_ok():
+            if auth_security_policy()["web_portal"] and not self.secure_client_cert_ok():
                 self.send_html("<h1>Client certificate required</h1><p>Install a trusted TAK Gateway Web GUI client certificate, then connect over the secure Web GUI URL.</p>", 403)
                 return
+            # X-Real-IP is trusted only on the local nginx hop, not on direct HTTP.
+            login_ip = (self.headers.get("X-Real-IP", "") if self.trusted_nginx_client()
+                        else str(self.client_address[0])) or "unknown"
+            if login_attempt_limited(login_ip):
+                self.send_html(login_page("Too many login attempts. Try again later."), 429)
+                return
             ok, msg = pam_authenticate(fields.get("username", ""), fields.get("password", ""))
+            record_login_result(login_ip, ok)
             if not ok:
                 self.send_html(login_page(msg), 403)
                 return
@@ -5955,6 +6633,7 @@ class Handler(BaseHTTPRequestHandler):
             created_epoch = time.time()
             AUTH_SESSIONS[sid] = {
                 "user": fields.get("username", "").strip(),
+                "credential_csrf": secrets.token_urlsafe(32),
                 "created": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "created_epoch": created_epoch,
                 "expires_epoch": created_epoch + WEB_SESSION_TIMEOUT_SECONDS,
@@ -5970,6 +6649,72 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_redirect("/login")
             else:
                 self.send_html("<h1>Forbidden</h1><p>Invalid token.</p>", 403)
+            return
+        if parsed.path in ("/tak-rig-cert-create", "/security-cert-revoke"):
+            # These credential-management routes cannot use the pre-setup token
+            # bypass. Require a fully configured, authenticated admin session,
+            # a genuine HTTPS proxy connection, and a matching form token.
+            session_csrf = self.credential_csrf_token() if web_auth_complete() else ""
+            submitted_csrf = fields.get("token", "")
+            if (not session_csrf or not self.trusted_nginx_client()
+                    or not submitted_csrf
+                    or not secrets.compare_digest(submitted_csrf, session_csrf)):
+                self.send_html(
+                    "<h1>Forbidden</h1><p>Administrator session or security form token "
+                    "is invalid. Return to /setup/, sign in, and refresh before retrying.</p>", 403,
+                )
+                return
+            if parsed.path == "/security-cert-revoke":
+                try:
+                    kind = fields.get("cert_kind", "")
+                    name = fields.get("cert_name", "")
+                    auth_revoke_managed_client_cert(kind, name)
+                    write_setup_notice(f"Revoked {kind} certificate: {name}.", "success", "configure-security")
+                except Exception as exc:
+                    write_setup_notice(f"Certificate not revoked: {exc}", "error", "configure-security")
+                self.send_redirect("/setup/")
+                return
+            try:
+                name = fields.get("rig_device_name", "").strip()
+                password = fields.get("rig_p12_password", "")
+                gateway_url = fields.get("rig_gateway_url", "").strip()
+                info = auth_create_tak_rig_client_cert(name, password, gateway_url)
+                from tak_gateway_auth import CA_CERT
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                    bundle.write(info["p12"], arcname=Path(info["p12"]).name)
+                    bundle.write(CA_CERT, arcname="tak-gateway-ca.crt")
+                    bundle.write(info["connection_json"], arcname="connection.json")
+                # A newly issued credential is downloaded once. Do not cache it
+                # or expose a public GET route to retrieve a private key later.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="tak-rig-{name}-enrollment.zip"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(buf.getvalue())))
+                self.end_headers()
+                self.safe_write(buf.getvalue())
+            except Exception as exc:
+                write_setup_notice(f"TAK Rig certificate generation failed: {exc}", "error", "configure-security")
+                self.send_redirect("/setup/")
+            return
+        if parsed.path == "/security-policy-save":
+            try:
+                choices = {}
+                for key in auth_security_policy():
+                    value = fields.get("cert_" + key, "")
+                    if value not in ("required", "optional"):
+                        raise ValueError("Choose a certificate requirement for every connection.")
+                    choices[key] = value == "required"
+                if choices["web_portal"] and not self.secure_client_cert_ok():
+                    raise ValueError("To require a browser certificate, first access this portal with an authorized browser certificate.")
+                auth_save_security_policy(choices)
+                write_setup_notice("Security settings saved. Certificate requirements updated.", "success", "webgui-auth")
+            except Exception as exc:
+                write_setup_notice(f"Security settings not changed: {exc}", "error", "webgui-auth")
+            self.send_redirect("/setup/")
             return
         if parsed.path == "/setup-ui-state":
             try:
@@ -6161,6 +6906,25 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
             return
+        if parsed.path == "/replay-delete-periods":
+            try:
+                raw = json.loads(fields.get("ranges", "[]"))
+                if not isinstance(raw, list) or not raw:
+                    raise ValueError("Select at least one replay period to delete.")
+                ranges = []
+                for item in raw:
+                    if not isinstance(item, dict):
+                        raise ValueError("Invalid Replay delete selection.")
+                    start = replay_parse_time_input(str(item.get("start") or ""))
+                    end = replay_parse_time_input(str(item.get("end") or ""))
+                    if start is None or end is None or end <= start:
+                        raise ValueError("Choose valid Replay entries to delete.")
+                    ranges.append((start, end))
+                res = replay_delete_periods(ranges)
+                self.send_json(res)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            return
         if parsed.path == "/replay-merge-periods":
             try:
                 vals = [replay_parse_time_input(fields.get(k, "")) for k in ("first_start","first_end","second_start","second_end")]
@@ -6275,6 +7039,10 @@ class Handler(BaseHTTPRequestHandler):
 
         write_env(DIRECT_ENV, {
             "DIRECT_FEED_ALLOW_INBOUND_COT": "false",
+            "DIRECT_FEED_EUD_PLI_RELAY_ENABLE": direct_prev.get("DIRECT_FEED_EUD_PLI_RELAY_ENABLE", "true"),
+            "DIRECT_FEED_EUD_PLI_FAILOVER_ENABLE": direct_prev.get("DIRECT_FEED_EUD_PLI_FAILOVER_ENABLE", "true"),
+            "DIRECT_FEED_EUD_PLI_OTS_EVIDENCE_SECONDS": direct_prev.get("DIRECT_FEED_EUD_PLI_OTS_EVIDENCE_SECONDS", "20"),
+            "DIRECT_FEED_EUD_PLI_FAILBACK_GRACE_SECONDS": direct_prev.get("DIRECT_FEED_EUD_PLI_FAILBACK_GRACE_SECONDS", "20"),
             "DIRECT_FEED_PRIORITY_PLI_ENABLE": "true",
             "DIRECT_FEED_BIND": val("DIRECT_FEED_BIND", "0.0.0.0"),
             "DIRECT_FEED_ENABLE": val("DIRECT_FEED_ENABLE", "false"),
@@ -6285,6 +7053,30 @@ class Handler(BaseHTTPRequestHandler):
             "DIRECT_FEED_TLS": val("DIRECT_FEED_TLS", "off"),
         }, "Direct EUD Feed configuration")
 
+        adsb_filter_alt_mode = val("ADSB_FILTER_ALTITUDE_MODE", "all").strip().lower()
+        if adsb_filter_alt_mode not in ("all", "above", "below"):
+            adsb_filter_alt_mode = "all"
+        adsb_filter_alt_unit = val("ADSB_FILTER_ALTITUDE_UNIT", "ft").strip().lower()
+        if adsb_filter_alt_unit not in ("ft", "m"):
+            adsb_filter_alt_unit = "ft"
+        try:
+            adsb_filter_alt_value = max(0.0, float(val("ADSB_FILTER_ALTITUDE_VALUE", "10000")))
+        except Exception:
+            adsb_filter_alt_value = 10000.0 if adsb_filter_alt_unit == "ft" else 3048.0
+        adsb_filter_alt_ft = adsb_filter_alt_value if adsb_filter_alt_unit == "ft" else adsb_filter_alt_value / 0.3048
+
+        adsb_range_mode_save = val("ADSB_RANGE_MODE", "manual").strip().lower()
+        if adsb_range_mode_save not in ("manual", "default"):
+            adsb_range_mode_save = "manual"
+        adsb_range_raw = val("ADSB_RANGE_MILES", "10").strip()
+        try:
+            adsb_range_number = float(adsb_range_raw)
+        except Exception as exc:
+            raise ValueError("ADS-B Range must be a number from 1 through 288 miles.") from exc
+        if not (1.0 <= adsb_range_number <= 288.0):
+            raise ValueError("ADS-B Range must be from 1 through 288 miles.")
+        adsb_range_saved = (f"{adsb_range_number:.3f}").rstrip("0").rstrip(".")
+
         write_env(ADSB_ENV, {
             "ADSB_ENABLE": val("ADSB_ENABLE", "false"),
             "ADSB_SOURCE_TYPE": val("ADSB_SOURCE_TYPE", "airplanes_live"),
@@ -6294,6 +7086,9 @@ class Handler(BaseHTTPRequestHandler):
             "ADSB_SOURCE_PATH": val("ADSB_SOURCE_PATH", "/data/aircraft.json"),
             "ADSB_SOURCE_URL": val("ADSB_SOURCE_URL", "https://api.airplanes.live/v2/point/{lat}/{lon}/{radius_nm}"),
             "ADSB_SOURCE_PARSER": val("ADSB_SOURCE_PARSER", "airplanes_live"),
+            "ADSB_FALLBACK_ENABLE": val("ADSB_FALLBACK_ENABLE", "true"),
+            "ADSB_FALLBACK_URL": val("ADSB_FALLBACK_URL", "https://api.adsb.lol/v2/point/{lat}/{lon}/{radius_nm}"),
+            "ADSB_PRIMARY_RETRY_SECONDS": val("ADSB_PRIMARY_RETRY_SECONDS", "600"),
             "ADSB_SOURCE_REFRESH_SECONDS": val("ADSB_SOURCE_REFRESH_SECONDS", "10"),
             "ADSB_AIRCRAFT_STALE_SECONDS": val("ADSB_AIRCRAFT_STALE_SECONDS", "70"),
             "ADSB_CENTER_REFRESH_SECONDS": val("ADSB_CENTER_REFRESH_SECONDS", "90"),
@@ -6302,9 +7097,11 @@ class Handler(BaseHTTPRequestHandler):
             "ADSB_SOURCE_HEADER_1_VALUE": val("ADSB_SOURCE_HEADER_1_VALUE", ""),
             "ADSB_DYNAMIC_URL_ENABLE": val("ADSB_DYNAMIC_URL_ENABLE", "true"),
             "ADSB_CENTER_SOURCE": val("ADSB_CENTER_SOURCE", "eud-priority-chain"),
-            "ADSB_RANGE_MILES": val("ADSB_RANGE_NM", "10"),
-            "ADSB_RANGE_MODE": "manual" if val("ADSB_RANGE_NM", "10") != "default" else "default",
-            "ADSB_RANGE_NM": val("ADSB_RANGE_NM", "10"),
+            "ADSB_RANGE_MILES": adsb_range_saved,
+            "ADSB_RANGE_MODE": adsb_range_mode_save,
+            # Legacy compatibility key: historical releases named this NM even
+            # though the Web GUI and runtime treated the user-facing value as miles.
+            "ADSB_RANGE_NM": adsb_range_saved,
             "ADSB_MANUAL_CENTER": val("ADSB_MANUAL_CENTER", ""),
             "ADSB_FAILOVER_TRIGGER_COT_CONNECT_FAIL": "true",
             "ADSB_FAILOVER_TRIGGER_TLS_AUTH_FAIL": "true",
@@ -6322,6 +7119,13 @@ class Handler(BaseHTTPRequestHandler):
             "ADSB_CUSTOM_SEEN_FIELD": "seen",
             "ADSB_OUTPUT": val("ADSB_OUTPUT", "direct-feed"),
             "ADSB_PROFILE": val("ADSB_PROFILE", "all"),
+            "ADSB_FILTER_ALTITUDE_MODE": adsb_filter_alt_mode,
+            "ADSB_FILTER_ALTITUDE_FT": f"{adsb_filter_alt_ft:.2f}",
+            "ADSB_FILTER_ALTITUDE_UNIT": adsb_filter_alt_unit,
+            "ADSB_FILTER_CIVIL": val("ADSB_FILTER_CIVIL", "true"),
+            "ADSB_FILTER_GOVERNMENT": val("ADSB_FILTER_GOVERNMENT", "true"),
+            "ADSB_FILTER_MILITARY": val("ADSB_FILTER_MILITARY", "true"),
+            "ADSB_FILTER_UNKNOWN": val("ADSB_FILTER_UNKNOWN", "true"),
         }, "ADS-B configuration")
         write_adsb_watchlist(val("ADSB_WATCHLIST_TEXT", ""))
 
@@ -6494,10 +7298,10 @@ def main() -> int:
         ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ctx.load_cert_chain(certfile=cert_info["cert"], keyfile=cert_info["key"])
         ctx.load_verify_locations(cafile=str(AUTH_CA_CERT))
-        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.verify_mode = ssl.CERT_OPTIONAL
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
         scheme = "https"
-        print("TAK Gateway secure Web GUI direct mode active: client certificate + Linux user required")
+        print("TAK Gateway secure Web GUI direct mode active: Linux user required; client certificate requirements configurable")
     if complete and SETUP_FRONTEND == "nginx":
         print(f"TAK Gateway basemap asset listener active on http://{bind_host}:{PORT}/; secure Web GUI frontend: https://<server-ip>:{AUTH_SECURE_FRONTEND_PORT}/setup")
     else:

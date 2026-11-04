@@ -1,6 +1,6 @@
 # TAK Gateway Controller API v1
 
-Authenticated HTTPS API for ATAK controller plugins. It is available only through nginx on port 9443 and requires a dedicated client certificate with `replay-control` scope.
+Authenticated HTTPS API for ATAK controller plugins, exposed via nginx on port 9443. By default it requires a dedicated client certificate with `replay-control` scope. In **Configure Security**, an administrator can permit access using an authenticated Web Portal administrator session instead of a client certificate; controller access never becomes anonymous.
 
 Create a certificate:
 

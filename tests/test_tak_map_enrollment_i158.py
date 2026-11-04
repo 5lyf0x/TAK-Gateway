@@ -103,7 +103,7 @@ def test_nginx_and_public_catalog() -> None:
         "location = /basemaps/catalog",
         "location = /basemaps/catalog.json",
         'add_header Access-Control-Allow-Origin "*" always;',
-        "if ($ssl_client_verify != SUCCESS) { return 403; }",
+        "proxy_set_header X-SSL-Client-Verify $ssl_client_verify;",
         "proxy_set_header Host $http_host;",
         "proxy_set_header X-Forwarded-Host $http_host;",
     ):
@@ -146,7 +146,7 @@ def test_nginx_and_public_catalog() -> None:
 def test_ui_and_controller_compatibility() -> None:
     source = (APP / "tak_gateway_setup_web.py").read_text()
     card = web.tak_map_enrollment_card_html("test-token", "https://gateway.example.test:9443")
-    assert "Configure TAK Map Enrollment" in card
+    assert "Configure Security" in card and "Enroll TAK Map Service" in card
     assert "/tak-map-enrollment-configure" in card
     assert 'value="https://gateway.example.test:9443"' in card
     assert "bundle_password" not in card

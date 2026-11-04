@@ -1,4 +1,4 @@
-# Configure TAK Map Enrollment
+# Advanced: TAK Map Service Enrollment (SSH)
 
 TAK Gateway i158 and later replace the Replay-only enrollment workflow with one durable TAK Map service enrollment.
 
@@ -8,7 +8,7 @@ Enrollment writes and validates the nginx and certificate state without restarti
 
 ## What the workflow configures
 
-The secure Setup Web card connects to the TAK Map server over SSH and performs all of the following in one operation:
+The advanced TAK Map Service Enrollment section within **Configure Security** connects to the TAK Map server over SSH and performs all of the following in one operation:
 
 - creates or reuses a unique `tak-map-service` client certificate;
 - migrates a valid same-label Replay enrollment in place when available;
@@ -23,7 +23,7 @@ SSH and sudo passwords are process-only and are not written to disk.
 
 ## Existing TAK Map servers
 
-After upgrading TAK Gateway and TAK Map, run Configure TAK Map Enrollment once for each existing TAK Map instance. Enter the same server label used by the old Replay enrollment. If its certificate and key are present, valid, enabled, and not revoked, i158 preserves them and promotes that identity to `tak-map-service`.
+After upgrading TAK Gateway and TAK Map, run Advanced TAK Map Service Enrollment (SSH) once for each existing TAK Map instance. Enter the same server label used by the old Replay enrollment. If its certificate and key are present, valid, enabled, and not revoked, i158 preserves them and promotes that identity to `tak-map-service`.
 
 A new certificate is created only when no reusable enrollment exists or the old credential is missing, expired, revoked, disabled, or otherwise unusable.
 
@@ -36,9 +36,9 @@ The enrollment manifest points TAK Map to these restricted Gateway HTTPS resourc
 - `/basemaps/xml/`
 - `/tiles/`
 
-The end-user browser requests transparent dynamic overlay tiles directly from TAK Gateway while TAK Map requests the base layer directly from its original provider. ATAK may continue using the server-composited Gateway tile URLs. These paths require the Gateway HTTPS server certificate but do not request a browser client certificate. All other secure Gateway paths continue to require their existing authorized client certificate.
+The end-user browser requests transparent dynamic overlay tiles directly from TAK Gateway while TAK Map requests the base layer directly from its original provider. ATAK may continue using the server-composited Gateway tile URLs. These paths require the Gateway HTTPS server certificate but do not request a browser client certificate. Certificate requirements for other APIs are configured independently in **Configure Security**.
 
-Every browser must trust the CA that issued the Gateway HTTPS server certificate and must use a hostname or IP address included in that certificate's Subject Alternative Name. Configure TAK Map Enrollment adds the entered public Gateway hostname/IP to the managed server certificate when required.
+Every browser must trust the CA that issued the Gateway HTTPS server certificate and must use a hostname or IP address included in that certificate's Subject Alternative Name. TAK Map Service Enrollment adds the entered public Gateway hostname/IP to the managed server certificate when required.
 
 ## Future services and renewal
 
@@ -46,4 +46,4 @@ The certificate represents the TAK Map service instance rather than a single API
 
 ## Android Controller compatibility
 
-Configure TAK Map Enrollment does not modify Controller certificates or authorization. `/api/controller/v1` remains controller-certificate-only, including recording start/stop, recording names, saved-recording retrieval, and playback start, pause, resume, back, and stop.
+TAK Map Service Enrollment does not modify Controller certificates or authorization. `/api/controller/v1` requires a controller certificate by default; administrators can optionally permit authenticated Web Portal administrator sessions through **Configure Security**. Anonymous Controller API access remains prohibited.

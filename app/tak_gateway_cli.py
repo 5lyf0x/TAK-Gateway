@@ -47,6 +47,7 @@ SETUP_WEB_SERVICE = "tak-gateway-setup-web.service"
 KNOWN_SERVICES = [
     "tak-direct-feed.service",
     "tak-input-gateway.service",
+    "tak-replay-recorder.service",
     "tak-gateway-meshtastic-geochat.service",
     "tak-fallback-manager.service",
     "tak-external-sources.service",
@@ -225,6 +226,10 @@ def interactive_setup(args: argparse.Namespace) -> int:
     )
     direct_values = {
         "DIRECT_FEED_ALLOW_INBOUND_COT": direct.get("DIRECT_FEED_ALLOW_INBOUND_COT", "false"),
+        "DIRECT_FEED_EUD_PLI_RELAY_ENABLE": direct.get("DIRECT_FEED_EUD_PLI_RELAY_ENABLE", "true"),
+        "DIRECT_FEED_EUD_PLI_FAILOVER_ENABLE": direct.get("DIRECT_FEED_EUD_PLI_FAILOVER_ENABLE", "true"),
+        "DIRECT_FEED_EUD_PLI_OTS_EVIDENCE_SECONDS": direct.get("DIRECT_FEED_EUD_PLI_OTS_EVIDENCE_SECONDS", "20"),
+        "DIRECT_FEED_EUD_PLI_FAILBACK_GRACE_SECONDS": direct.get("DIRECT_FEED_EUD_PLI_FAILBACK_GRACE_SECONDS", "20"),
         "DIRECT_FEED_PRIORITY_PLI_ENABLE": direct.get("DIRECT_FEED_PRIORITY_PLI_ENABLE", "true"),
         "DIRECT_FEED_BIND": prompt_text("Direct Feed Bind Address", "0.0.0.0 listens on all network interfaces. Use a specific IP to limit the listener.", direct.get("DIRECT_FEED_BIND", "0.0.0.0")) if enable_direct else direct.get("DIRECT_FEED_BIND", "0.0.0.0"),
         "DIRECT_FEED_ENABLE": "true" if enable_direct else "false",
@@ -262,7 +267,9 @@ def interactive_setup(args: argparse.Namespace) -> int:
         "ADSB_SOURCE_PARSER": adsb.get("ADSB_SOURCE_PARSER", "airplanes_live"),
         "ADSB_DYNAMIC_URL_ENABLE": adsb.get("ADSB_DYNAMIC_URL_ENABLE", "true"),
         "ADSB_CENTER_SOURCE": "eud-priority-chain",
-        "ADSB_RANGE_NM": adsb.get("ADSB_RANGE_NM", "10"),
+        "ADSB_RANGE_MILES": adsb.get("ADSB_RANGE_MILES", adsb.get("ADSB_RANGE_NM", "10")),
+        "ADSB_RANGE_MODE": adsb.get("ADSB_RANGE_MODE", "manual"),
+        "ADSB_RANGE_NM": adsb.get("ADSB_RANGE_NM", adsb.get("ADSB_RANGE_MILES", "10")),
         "ADSB_MANUAL_CENTER": "",
         "ADSB_SOURCE_REFRESH_SECONDS": adsb.get("ADSB_SOURCE_REFRESH_SECONDS", "10"),
         "ADSB_SOURCE_TIMEOUT_SECONDS": adsb.get("ADSB_SOURCE_TIMEOUT_SECONDS", "10"),
@@ -285,7 +292,22 @@ def interactive_setup(args: argparse.Namespace) -> int:
             adsb_values["ADSB_SOURCE_URL"] = "https://api.airplanes.live/v2/point/{lat}/{lon}/{radius_nm}"
             adsb_values["ADSB_DYNAMIC_URL_ENABLE"] = "true"
             adsb_values["ADSB_CENTER_SOURCE"] = "eud-priority-chain"
-            adsb_values["ADSB_RANGE_NM"] = prompt_choice("ADS-B Range", "Range for Airplanes.live dynamic requests. Use default to return to the active ADS-B profile default.", [("10","10"),("25","25"),("50","50"),("100","100"),("150","150"),("200","200"),("250","250"),("default","default")], adsb_values.get("ADSB_RANGE_NM", "10"))
+            range_default = adsb_values.get("ADSB_RANGE_MILES", adsb_values.get("ADSB_RANGE_NM", "10"))
+            while True:
+                range_text = prompt_text("ADS-B Range (miles)", "Enter a custom range from 1 through 288 miles.", range_default).strip()
+                try:
+                    range_number = float(range_text)
+                except Exception:
+                    print("  Enter a numeric ADS-B range from 1 through 288 miles.")
+                    continue
+                if not (1.0 <= range_number <= 288.0):
+                    print("  ADS-B range must be from 1 through 288 miles.")
+                    continue
+                range_saved = (f"{range_number:.3f}").rstrip("0").rstrip(".")
+                adsb_values["ADSB_RANGE_MILES"] = range_saved
+                adsb_values["ADSB_RANGE_NM"] = range_saved
+                adsb_values["ADSB_RANGE_MODE"] = "manual"
+                break
             adsb_values["ADSB_SOURCE_PARSER"] = "airplanes_live"
         else:
             adsb_values["ADSB_SOURCE_HOST"] = prompt_text("ADS-B Source Host", "Host/IP for the local or LAN ADS-B source.", adsb_values["ADSB_SOURCE_HOST"])
@@ -586,6 +608,8 @@ def status(args: argparse.Namespace) -> int:
         print(f"  clients: {d_status.get('client_count', 0)}")
         print(f"  ingest: {d_status.get('ingest_state', 'unknown')} {d_status.get('ingest_listen', '')}")
         print(f"  inbound CoT received: {d_status.get('inbound_cot_count', 0)}")
+        print(f"  EUD PLI relay: {'enabled' if d_status.get('eud_pli_relay_enabled') else 'disabled'}; cached={d_status.get('eud_pli_cache_count', 0)} relayed={d_status.get('eud_pli_relay_count', 0)} replayed={d_status.get('eud_pli_replay_count', 0)}")
+        print(f"  PLI failover: {d_status.get('eud_pli_failover_mode', 'Direct Feed Fallback')}; OTS observer={d_status.get('ots_observer_state', 'unknown')} OTS EUDs={d_status.get('ots_observer_eud_count', 0)} duplicates-suppressed={d_status.get('eud_pli_ots_duplicate_suppressed_count', 0)}")
         if d_status.get("last_position"):
             print(f"  last EUD position: {d_status.get('last_position')} from {d_status.get('last_position_callsign', '')}")
         else:
@@ -601,6 +625,9 @@ def status(args: argparse.Namespace) -> int:
         print(f"  state: {adsb_status.get('state', 'unknown')}")
         print(f"  profile: {adsb_status.get('profile', '')}")
         print(f"  output: {adsb_status.get('output', '')}")
+        print(f"  provider: {adsb_status.get('active_provider', '')}")
+        print(f"  fallback active: {bool(adsb_status.get('fallback_active'))}")
+        print(f"  aircraft filtered: {adsb_status.get('aircraft_filter_excluded', '')}")
         print(f"  aircraft published: {adsb_status.get('aircraft_published', '')}")
         if adsb_status.get("last_error"):
             print(f"  last error: {adsb_status.get('last_error')}")

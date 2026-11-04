@@ -66,7 +66,7 @@ def parse_env(path: Path) -> Dict[str, str]:
 
 def bool_env(value: str, default: bool = False) -> bool:
     if value is None:
-        return default
+        return float(default)
     return str(value).strip().lower() in ("1", "true", "yes", "on", "y")
 
 _json_write_lock = threading.RLock()
@@ -358,18 +358,18 @@ def get_profile_default_miles(profile: str) -> Optional[int]:
         "watch": None,
     }.get(profile, 10)
 
-def current_adsb_range_miles(adsb_env: Dict[str, str]) -> int:
+def current_adsb_range_miles(adsb_env: Dict[str, str]) -> float:
     # Runtime command implementation can set ADSB_RANGE_MODE=manual/default and ADSB_RANGE_MILES.
     profile = normalize_adsb_profile(adsb_env.get("ADSB_PROFILE", "all"))
     mode = adsb_env.get("ADSB_RANGE_MODE", "default").lower()
     if mode == "manual":
         val = parse_float(adsb_env.get("ADSB_RANGE_MILES"))
         if val is not None:
-            return int(max(1, min(288, val)))  # 250 NM ~= 288 mi
+            return max(1.0, min(288.0, float(val)))  # 250 NM ~= 288 mi
     default = get_profile_default_miles(profile)
     if default is None:
         val = parse_float(adsb_env.get("ADSB_RANGE_MILES"))
-        return int(val or 10)
+        return max(1.0, min(288.0, float(val or 10)))
     return default
 
 _direct_feed_publisher_lock = threading.RLock()
@@ -771,7 +771,7 @@ def aircraft_to_cot(ac: Dict[str, Any], stale_seconds: int = 70) -> Optional[str
         f'{emergency_overlay_cot(emergency)}'
         f'<track speed="{speed_mps:.2f}" course="{track:.1f}"/>'
         f'<remarks>{xml_text(remarks)}</remarks>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i211"/>'
         f'<takgateway_adsb '
         f'hex="{xml_attr(hexid)}" '
         f'flight="{xml_attr(flight)}" '
@@ -782,6 +782,7 @@ def aircraft_to_cot(ac: Dict[str, Any], stale_seconds: int = 70) -> Optional[str
         f'owner_operator="{xml_attr(owner_operator)}" '
         f'category="{xml_attr(category)}" '
         f'emergency="{xml_attr(emergency)}" '
+        f'provider="{xml_attr(adsb_first_text(ac, "_takgateway_provider", "provider"))}" '
         f'altitude_ft="{xml_attr(altitude_meta)}" '
         f'groundspeed_mph="{speed_mph:.0f}" '
         f'classification="{xml_attr(owner)}" '
@@ -790,10 +791,71 @@ def aircraft_to_cot(ac: Dict[str, Any], stale_seconds: int = 70) -> Optional[str
     )
 
 def ac_altitude_ft(ac: Dict[str, Any]) -> Optional[float]:
-    alt = parse_float(ac.get("alt_baro"))
+    raw = ac.get("alt_baro")
+    if isinstance(raw, str) and raw.strip().lower() == "ground":
+        return 0.0
+    alt = parse_float(raw)
     if alt is None:
-        alt = parse_float(ac.get("alt_geom"))
+        raw = ac.get("alt_geom")
+        if isinstance(raw, str) and raw.strip().lower() == "ground":
+            return 0.0
+        alt = parse_float(raw)
     return alt
+
+
+def adsb_filter_class(ac: Dict[str, Any]) -> str:
+    """Return the operator-facing ADS-B filter class.
+
+    This classification is intentionally separate from the CoT affiliation/icon
+    classifier so adding an Unknown filter cannot change existing ATAK symbols.
+    Strong military and government/public-safety evidence wins first. Aircraft
+    with no descriptive identity beyond a Mode-S address are Unknown; remaining
+    tracks are treated as Civil for publishing-filter purposes.
+    """
+    if is_military(ac):
+        return "military"
+    if government_match_reason(ac)[0]:
+        return "government"
+    descriptive = adsb_first_text(
+        ac, "flight", "r", "registration", "t", "type", "desc", "description",
+        "ownOp", "operator", "category",
+    )
+    return "civilian" if descriptive else "unknown"
+
+
+def adsb_operator_filter_match(ac: Dict[str, Any], cfg: Dict[str, str]) -> Tuple[bool, str]:
+    """Apply explicit WebGUI ADS-B publishing filters after profile selection.
+
+    The new controls affect publication only. Callers may still record rejected
+    rows to Replay before omitting them from live TAK output.
+    """
+    cls = adsb_filter_class(ac)
+    class_key = {
+        "civilian": "ADSB_FILTER_CIVIL",
+        "government": "ADSB_FILTER_GOVERNMENT",
+        "military": "ADSB_FILTER_MILITARY",
+        "unknown": "ADSB_FILTER_UNKNOWN",
+    }[cls]
+    if not bool_env(cfg.get(class_key), True):
+        return False, f"class:{cls}"
+
+    mode = str(cfg.get("ADSB_FILTER_ALTITUDE_MODE") or "all").strip().lower()
+    if mode not in ("all", "above", "below"):
+        mode = "all"
+    if mode == "all":
+        return True, "matched"
+
+    threshold = parse_float(cfg.get("ADSB_FILTER_ALTITUDE_FT"))
+    if threshold is None or threshold < 0:
+        return True, "matched"
+    altitude = ac_altitude_ft(ac)
+    if altitude is None:
+        return False, "altitude:unknown"
+    if mode == "above" and altitude < threshold:
+        return False, "altitude:below-threshold"
+    if mode == "below" and altitude > threshold:
+        return False, "altitude:above-threshold"
+    return True, "matched"
 
 # Automatic ADS-B ownership classifier. No runtime classification commands.
 # Military matches are evaluated before government/public-safety matches so

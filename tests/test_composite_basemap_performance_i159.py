@@ -173,7 +173,7 @@ def test_public_catalog_http2_diagnostics_and_enrollment_reload() -> None:
         "X-TAKGW-Tile-Cache",
         "X-TAKGW-Tile-Render-Ms",
         "X-TAKGW-Tile-Upstream-Ms",
-        "if ($ssl_client_verify != SUCCESS) { return 403; }",
+        "proxy_set_header X-SSL-Client-Verify $ssl_client_verify;",
     ):
         assert token in text, token
 

@@ -2,7 +2,7 @@
 
 TAK Gateway is a Linux-hosted data aggregation, tactical feed, and historical recording service for TAK-compatible clients. It can operate with TAK Map, TAK Rig, ATAK, XTAK, and configured TAK Server / OpenTAKServer deployments.
 
-> **Version availability:** This overview covers validated features through **v1.1.0-i210**. The GitHub `main` source tree and its existing GitHub Release are currently at **i192**; the i210 installation ZIP has been validated separately and has **not yet been published to GitHub**. Do not confuse the older GitHub release asset with i210.
+> **Version availability:** This overview covers validated features through **v1.1.0-i211** (a README refresh of i210). The GitHub `main` source tree and its existing GitHub Release are currently at **i192**; the i211 installation ZIP is supplied separately and has **not been published to GitHub**. Do not confuse the older GitHub release asset with i211.
 
 ## Features
 
@@ -53,15 +53,15 @@ The Web Portal still requires an authorized Linux username/password session. Dis
 
 ## Install
 
-Download the separately validated `tak-gateway-v1.1.0-i210.zip` into `~/Downloads`, then run:
+Download `tak-gateway-v1.1.0-i211.zip` into `~/Downloads`, then run:
 
 ```bash
 cd ~/Downloads
-unzip -o tak-gateway-v1.1.0-i210.zip -d tak-gateway-v1.1.0-i210
-cd tak-gateway-v1.1.0-i210/tak-gateway-public-setup-v210
+unzip -o tak-gateway-v1.1.0-i211.zip -d tak-gateway-v1.1.0-i211
+cd tak-gateway-v1.1.0-i211/tak-gateway-public-setup-v211
 sudo ./install.sh
 ```
 
 The installer is intended to update the existing Gateway deployment in place while preserving configured sources, security state, certificates, and recorded Replay data.
 
-For deeper technical details, refer to `docs/SECURITY-POLICY.md`, `docs/CERTIFICATE-FREE-RECEIVING.md`, `docs/REPLAY-API.md`, and `docs/SOURCE-EXTENSIONS.md` in the **i210 source package**.
+For deeper technical details, refer to `docs/SECURITY-POLICY.md`, `docs/CERTIFICATE-FREE-RECEIVING.md`, `docs/REPLAY-API.md`, and `docs/SOURCE-EXTENSIONS.md` in this source package. Release history is retained in `CHANGELOG.md`.

@@ -75,8 +75,8 @@ def main():
 
     # Re-render the nginx frontend before enrollment. The supplied public
     # Gateway hostname/IP is added to the server certificate SAN when needed.
-    # mTLS remains enforced for every path except the tightly limited public
-    # basemap catalog/XML/tile routes.
+    # Enrollment preserves certificate-based access; Configure Security controls
+    # optional requirements for the portal, Gateway Data, Replay, and Controller.
     nginx_info = configure_nginx(restart=False, extra_ips=extra_ips, extra_dns=extra_dns)
     info = create_tak_map_client_cert(args.label, gateway_url=args.gateway_url)
 

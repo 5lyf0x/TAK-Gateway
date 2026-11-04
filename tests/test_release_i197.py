@@ -10,7 +10,7 @@ APP = ROOT / "app"
 
 def test_release_contract():
     assert (ROOT / "VERSION").read_text().strip() == "v1.1.0"
-    assert (ROOT / "ITERATION").read_text().strip() == "i192"
+    assert (ROOT / "ITERATION").read_text().strip() == "i211"
     readme = (ROOT / "README.md").read_text()
     manifest = (ROOT / "MANIFEST.md").read_text()
     changelog = (ROOT / "CHANGELOG.md").read_text()
@@ -30,19 +30,25 @@ def test_release_contract():
     source_builder_css = (APP / "source-extension-builder.css").read_text()
     source_unit = (ROOT / "systemd" / "tak-source-extensions.service").read_text()
 
-    assert readme.startswith("# TAK Gateway v1.1.0 Public Release - i192")
-    assert "tak-gateway-v1.1.0-i192.zip" in readme
-    assert "tak-gateway-public-setup-v192" in readme
-    assert "Polygon Extent" in readme
-    assert "Full Original Shape" in readme
-    assert "nws-coverage-v12" in readme
-    assert "Public Release - i192 Manifest" in manifest
+    assert readme.startswith("# TAK Gateway v1.1.0")
+    assert "tak-gateway-v1.1.0-i211.zip" in readme
+    assert "tak-gateway-public-setup-v211" in readme
+    assert "Polygon Extent" in changelog
+    assert "Full Original Shape" in changelog
+    assert "nws-coverage-v12" in changelog
+    assert "Public Release - i211 Manifest" in manifest
     assert "test_nws_gaussian_contours_i178.py" in manifest
     assert "test_nws_polygon_extent_i179.py" in manifest
-    assert "test_release_i192.py" in manifest
-    assert changelog.startswith("# i192")
-    assert 'server_version = "tak-gateway-setup/19.0-i192"' in setup
-    assert "External Sources i192 coordinator starting" in external
+    assert "test_release_i197.py" in manifest
+    assert changelog.startswith("## v1.1.0 i211")
+    assert "## Features" in readme
+    assert "## Integrations" in readme
+    assert "## Security notes" in readme
+    assert "## Install" in readme
+    assert "certificate" in readme.lower()
+    assert "Replay API" in readme
+    assert 'server_version = "tak-gateway-setup/20.0-i211"' in setup
+    assert "External Sources i211 coordinator starting" in external
     assert 'NWS_COVERAGE_CACHE_VERSION = "nws-coverage-v12"' in external
     assert 'EXTSRC_NWS_ALERTS_POLYGON_EXTENT_MODE="clip-range"' in env_example
     assert 'name="EXTSRC_NWS_ALERTS_POLYGON_EXTENT_MODE"' in setup
@@ -87,7 +93,7 @@ def test_release_contract():
     assert "test_external_source_workers_i184.py" in manifest
     assert "test_nifc_grouping_i184.py" in manifest
     assert "test_nifc_stale_lifecycle_i192.py" in manifest
-    assert "NIFC source-timestamp stale lifecycle" in readme
+    assert "Enforces NIFC stale time against authoritative WFIGS perimeter timestamps" in changelog
     assert "NIFC_SOURCE_TIMESTAMP_FIELDS" in external
     assert "def filter_nifc_features_by_source_expiry" in external
     assert 'source_expiry_absolute="true"' in external
@@ -107,8 +113,19 @@ def test_release_contract():
     assert 'test_nws_nifc_regressions_i184.py' in manifest
     assert 'test_replay_index_rebuild_i185.py' in manifest
     assert 'test_replay_index_ui_i185.py' in manifest
-    assert 'REPLAY_PERIOD_INDEX_SCHEMA_VERSION = 2' in replay
+    assert 'REPLAY_PERIOD_INDEX_SCHEMA_VERSION = 8' in replay
     assert 'replay_chunks_rebuild' in replay
+    assert 'replay_search_aliases' in replay
+    assert 'replay_search_chunks' in replay
+    assert 'replay_period_identities' in replay
+    assert 'def _replay_period_resolve' in replay
+    assert 'stable_id' in replay
+    assert 'def replay_api_search' in replay
+    assert 'REPLAY_SEARCH_FIELDS' in replay
+    assert 'path == "/api/replay/v1/search"' in setup
+    assert '/api/replay/v1/search' in setup
+    assert 'tests/test_replay_search_i193.py' in manifest
+    assert 'tests/test_replay_period_identity_i194.py' in manifest
     assert 'fcntl.LOCK_EX | fcntl.LOCK_NB' in replay
     assert 'Rebuild already in progress.' in replay
     assert 'id="replayRebuildIndex"' in setup
@@ -119,7 +136,53 @@ def test_release_contract():
     assert "app/priority_chain_card.js" in manifest
     assert "docs/PRIORITY-CHAIN.md" in manifest
     assert "tests/test_priority_chain_i186.py" in manifest
-    assert "tests/test_release_i192.py" in manifest
+    assert "tests/test_release_i197.py" in manifest
+    replay = (ROOT / "app" / "tak_gateway_replay.py").read_text()
+    setup = (ROOT / "app" / "tak_gateway_setup_web.py").read_text()
+    for marker in ("REPLAY_PERIOD_INDEX_SCHEMA_VERSION = 8", "REPLAY_STATE_CHECKPOINT_INTERVAL_SECONDS = 15 * 60", "replay_state_checkpoints", "replay_period_identity_aliases", "lineage_key", "def replay_api_state", "def replay_maintenance_status", "def _start_replay_post_index_maintenance", "def rebuild_replay_state_checkpoints"):
+        assert marker in replay, marker
+    for marker in ("period_id", "def _replay_state_prune_checkpoints", "def _replay_state_adopt_legacy_checkpoints", '"extending"', '"pruning"'):
+        assert marker in replay, marker
+    assert 'path == "/api/replay/v1/state"' in setup or '"/api/replay/v1/state"' in setup
+    assert "tests/test_replay_state_i195.py" in manifest
+    assert "tests/test_replay_maintenance_i196.py" in manifest
+    assert "tests/test_replay_index_status_i197.py" in manifest
+    assert "tests/test_replay_rolling_checkpoints_i198.py" in manifest
+    assert "tests/test_replay_checkpoint_safety_i199.py" in manifest
+    assert "tests/test_direct_feed_pli_relay_i200.py" in manifest
+    assert "tests/test_direct_feed_pli_failover_i201.py" in manifest
+    assert "tests/test_direct_feed_runtime_ui_i202.py" in manifest
+    assert "tests/test_replay_continuity_i204.py" in manifest
+    assert "tests/test_replay_retention_i205.py" in manifest
+    assert "tests/test_replay_management_adsb_i206.py" in manifest
+    assert "tests/test_replay_webgui_i207.py" in manifest
+    assert 'id="replaySelectAll">Select All</button>' in setup
+    assert 'id="replayDeleteSelected" disabled>Delete Selected</button>' in setup
+    assert setup.index('id="replayDeleteSelected"') < setup.index('id="replayRebuildIndex"')
+    assert '/replay-delete-periods' in setup
+    assert 'id="adsbRangeMilesI206"' in setup
+    assert '<select name="ADSB_RANGE_NM">' not in setup
+    assert 'def delete_replay_periods' in replay
+    assert 'def _replay_i206_entry_name' in replay
+    assert "app/tak_gateway_replay_recorder.py" in manifest
+    assert "systemd/tak-replay-recorder.service" in manifest
+    assert "tak-replay-recorder.service" in installer
+    assert '"tak-replay-recorder.service"' in cli
+    assert "Adds a dedicated always-on Replay continuity watchdog service" in changelog
+    assert "ensure_recording_continuity_tick" in replay
+    assert "cleanup_wall_clock_retention" in replay
+    assert "retention_keep_from" in replay
+    assert "genuine recording gap" in replay.lower()
+    assert "tests/test_adsb_fallback_filters_i203.py" in manifest
+    assert 'DIRECT_FEED_EUD_PLI_RELAY_ENABLE="true"' in direct_example
+    assert 'DIRECT_FEED_EUD_PLI_FAILOVER_ENABLE="true"' in direct_example
+    assert 'DIRECT_FEED_EUD_PLI_OTS_EVIDENCE_SECONDS="20"' in direct_example
+    assert 'DIRECT_FEED_EUD_PLI_FAILBACK_GRACE_SECONDS="20"' in direct_example
+    assert "OTS Primary" in (APP / "tak_direct_feed.py").read_text()
+    assert "process_eud_pli_relay" in (APP / "tak_direct_feed.py").read_text()
+    assert "Replay Index Status" in setup
+    assert "applyReplayMaintenanceStatus(status)" in setup
+    assert "identity_count" in replay and "alias_count" in replay
     assert 'id="priorityChainCard"' in setup
     assert 'Priority Callsigns' in setup
     assert 'Last-known maximum age (minutes)' in setup
@@ -214,11 +277,17 @@ def test_existing_safety_contracts_remain():
         re.I,
     )
     assert "period_index" in replay
+    for marker in ("REPLAY_PERIOD_INDEX_SCHEMA_VERSION = 8", "REPLAY_STATE_CHECKPOINT_INTERVAL_SECONDS = 15 * 60", "replay_state_checkpoints", "def replay_api_state", "def rebuild_replay_state_checkpoints"):
+        assert marker in replay, marker
+    assert 'path == "/api/replay/v1/state"' in setup or '"/api/replay/v1/state"' in setup
+    manifest = (ROOT / "MANIFEST.md").read_text()
+    assert "tests/test_replay_state_i195.py" in manifest
+    assert "tests/test_release_i197.py" in manifest
 
 
 if __name__ == "__main__":
     test_release_contract()
     test_existing_safety_contracts_remain()
-    print("TAK Gateway i192 release contract tests passed")
+    print("TAK Gateway i211 release contract tests passed")
     sys.stdout.flush()
     os._exit(0)

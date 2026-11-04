@@ -82,11 +82,11 @@ def test_cycle_timing_header_states() -> None:
 
 
 def test_release_markers() -> None:
-    assert (ROOT / "ITERATION").read_text().strip() == "i192"
+    assert (ROOT / "ITERATION").read_text().strip() == "i211"
     setup = (APP / "tak_gateway_setup_web.py").read_text()
     external = (APP / "tak_external_sources.py").read_text()
-    assert 'server_version = "tak-gateway-setup/19.0-i192"' in setup
-    assert "External Sources i192 coordinator starting" in external
+    assert 'server_version = "tak-gateway-setup/20.0-i211"' in setup
+    assert "External Sources i211 coordinator starting" in external
     assert "source-cycle-timing" in setup
     assert "total_cycle_duration_seconds" in external
 
@@ -96,4 +96,4 @@ if __name__ == "__main__":
     test_icon_assets_are_native_and_lightweight()
     test_cycle_timing_header_states()
     test_release_markers()
-    print("TAK Gateway i192 AIS icon and cycle timing tests passed")
+    print("TAK Gateway i196 AIS icon and cycle timing tests passed")

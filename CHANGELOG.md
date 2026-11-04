@@ -1,3 +1,167 @@
+## v1.1.0 i211
+
+- Replace the lengthy iteration-history README with the concise TAK Map-style feature overview, including integrations, security guidance, and install commands.
+- Preserve the full historical release notes in CHANGELOG.md and existing technical documentation.
+- Carry forward all v1.1.0-i210 application functionality, including the certificate-management form authorization fix, Gateway Data, Replay API, and source integrations. No behavior or API changes.
+- Advance release identity to i211; retain i210 unchanged as a validated rollback package.
+
+## v1.1.0 i210
+
+- Fix Configure Security certificate revocation returning 403 Forbidden after an authenticated Web Portal login. Revocation and TAK Rig certificate bundle generation now use a strong per-session CSRF token instead of the independently rotating short setup PIN.
+- Bind certificate-management form tokens to the logged-in Linux administrator session. Require HTTPS via the trusted local nginx reverse proxy and reject empty/invalid/expired session tokens without performing any certificate operation.
+- Preserve existing certificate issuance, individual revocation, Web Portal authentication, client-certificate requirement settings, Gateway Data/Replay scopes, and state/configuration during upgrades. i209 remains unchanged for rollback.
+- Add regression tests for session isolation, bootstrap PIN rotation, incorrect/missing tokens, invalid proxy context, and successful authenticated certificate bundle creation and revocation.
+
+## v1.1.0 i209
+
+- Add TAK Rig read-only certificate issuance to Configure Security: one password-protected PKCS#12 per device, with Gateway CA and reference connection JSON in a one-time downloadable ZIP.
+- Add issued client certificate registry for Web Portal, TAK Map, TAK Rig, Replay and Controller identities, with individually confirmed revocation and expiration/fingerprint metadata.
+- Harden certificate verification against revoked/impersonated identities: require the presented certificate fingerprint to match the recorded fingerprint; retain legacy browser SHA-1 TLS proxy compatibility.
+- Preserve i208 certificate security settings, existing authentication, Replay archive, configuration, certificate material and trusted-network certificate-free read behavior. No automated TAK Rig bundle import is added in this release.
+
+## v1.1.0 i208
+
+- Rename the Web Portal's Configure TAK Map Enrollment card to Configure Security; offer configurable client-certificate requirements for Portal, Gateway Data, Replay and Controller APIs.
+- Make portal browser client certificates optional by default while requiring Linux/PAM login. Allow trusted LAN/VPN certificate-free Gateway Data GET reads by default.
+- Preserve read-only Replay mTLS by default with optional trusted-network GET access; preserve Controller mTLS by default with optional authenticated administrator session access.
+- Retain original certificate enrollment and SSH service enrollment under Advanced, existing gateway configuration and Replay history. Stabilize an inherited Replay test against date-based retention. Keep i207 unchanged for rollback.
+
+## v1.1.0 i207
+
+- Fixes Replay **Delete Selected** returning an HTML 404 by registering `/replay-delete-periods` in the authenticated POST route allowlist.
+- Adds a route-level regression that proves bulk delete reaches the JSON handler and removes only selected periods.
+- Adds compact, differently shaded gap rows between newest-first Playback entries when actual recording timestamps contain a positive gap.
+- Gap rows show human-friendly elapsed time, are informational only, and are excluded from selection/count/delete/rename/merge behavior.
+- Hardens the bulk-delete UI against non-JSON HTTP responses so route failures surface as clear Replay request errors.
+- Preserves i206 Replay management/ADS-B range behavior and all earlier Replay/Direct EUD Feed protections.
+
+## v1.1.0 i206
+
+- Adds Replay **Select All / Clear All** and a confirmed **Delete Selected** action to the left of **Rebuild Index** for exact multi-period deletion.
+- Deletes only selected Replay entries and cleans their chunks, persistent period/search index rows, period-local metadata, and matching checkpoint/period-identity records without spilling into adjacent unselected periods.
+- Automatically names newly-created Replay entries from the current server-local date/time while preserving pre-i206 entries and keeping manual Rename support.
+- Adds a regression proving Airplanes.live ↔ ADSB.lol fallback/failback transitions do not split a healthy continuous Replay recording.
+- Replaces the ADS-B Range dropdown with an editable 1–288 mile numeric field and a separate Auto/profile-default mode; custom values are shared by both public ADS-B providers.
+- Preserves i205 strict wall-clock retention and genuine-gap boundaries, i204 recorder continuity, and all earlier Replay/Direct EUD Feed protections.
+
+## v1.1.0 i205
+
+- Enforces Replay retention as strict wall-clock history instead of accumulated recorded duration. A `14D` setting can no longer retain sparse chunks spread across more than 14 calendar days.
+- Rounds the retention cutoff forward to the next 15-minute chunk boundary so retained data never exceeds the configured age.
+- Removes expired chunks from the persistent period/search index and runs the existing fail-safe checkpoint pruning after retention changes.
+- Changes period grouping so an actually missing 15-minute recorder interval creates a new Playback entry even when the durable recording-session flag remained active.
+- Keeps quiet/source-outage intervals continuous through the i204 zero-event watchdog chunks; no fake TAK events are introduced.
+- Keeps Stop/Start as a hard period boundary and assigns distinct stable identities to genuine split segments from the same recording session.
+- Adds i205 regressions for 30-day sparse-history pruning to 14 wall-clock days, strict cutoff rounding, genuine-gap splitting, quiet-chunk continuity, and distinct split-period IDs.
+- Preserves i204 recorder continuity, i203 ADS-B fallback/filter behavior, and all earlier Replay/Direct EUD Feed safety protections.
+
+## v1.1.0 i204
+
+- Adds a dedicated always-on Replay continuity watchdog service (`tak-replay-recorder.service`).
+- Guarantees a valid current 15-minute Replay chunk while recording is enabled, even when every enabled source is quiet; empty continuity chunks contain no fabricated CoT events.
+- Keeps the recorder timeline advancing independently from ADS-B/NIFC/USGS event arrival and triggers checkpoint extension on newly-created quiet intervals.
+- Never backfills intervals missed during a real watchdog/server outage, preserving truthful coverage-gap evidence.
+- Makes durable recording-session identity authoritative for Replay period grouping: an uninterrupted session remains one Select Period entry regardless of quiet/source-outage gaps.
+- Splits periods when recording truly stops and a new session starts, even if the underlying 15-minute chunks are adjacent.
+- Adds i204 regressions for quiet multi-hour continuity, historical missing intervals within one active session, true stop/start separation, no-outage-backfill behavior, service hardening, and installer/service registration.
+- Preserves i203 ADS-B provider fallback/filter behavior and all earlier Direct EUD Feed, Replay, Priority Chain, Source Extension, and external-source behavior.
+
+## v1.1.0 i203
+
+- Adds automatic Airplanes.live -> ADSB.lol public ADS-B provider fallback with a 10-minute Airplanes.live recovery probe interval and automatic failback.
+- Treats transport/TLS/timeout, non-2xx, invalid JSON, and unrecognized responses as provider failures while preserving valid empty responses as success.
+- Exposes active ADS-B provider and fallback state in the existing WebGUI runtime status.
+- Adds TAK Map-style altitude and CIV/GOV/MIL/UNK publishing filters to the existing ADS-B Source card; all filters default permissive.
+- Applies the explicit filters after the existing ADS-B Profile and keeps rows excluded only by those controls eligible for Replay recording.
+- Stores ADS-B provider provenance in `takgateway_adsb` CoT metadata.
+- Preserves i202 Direct EUD Feed Runtime status tables and all earlier Replay, Priority Chain, Source Extension, and external-source behavior.
+
+## v1.1.0 i202
+
+- Reworks the Direct EUD Feed Runtime status presentation into the approved three-group **Service / PLI Relay / OTS Observer** table.
+- Preserves the current TAK Gateway theme and adds responsive single-column stacking on narrow screens.
+- Keeps i201 OTS-aware PLI failover, counters, Direct Feed relay behavior, Replay integration, Priority Chain behavior, and security boundaries unchanged.
+
+## v1.1.0 i201
+
+- Adds explicit OTS-aware failover coordination to the i200 bidirectional Direct EUD Feed PLI relay.
+- Maintains a lightweight read-only observation session to the configured TAK Server / OpenTAKServer and learns recently visible live EUD UIDs.
+- Suppresses a duplicate 4242 PLI delivery only when both the source EUD and that specific Direct Feed recipient are recently visible on OTS; mere host/port reachability is never sufficient.
+- Keeps Direct-Feed-only recipients fully served even while OTS is healthy, and keeps relaying sources that are not proven present on OTS.
+- Uses a 20-second live OTS UID evidence window and a 20-second failback Transition window; OTS loss activates Direct Feed fallback immediately.
+- Exposes `OTS Primary`, `Transition`, and `Direct Feed Fallback` status plus OTS observer state, observed EUD count, and duplicate-suppression counters in Web/CLI status.
+- Preserves i200 sender exclusion, cache seeding, 10-second relay refresh, 180-second source expiry, Replay suppression/recording, Priority Chain behavior, and the general-inbound CoT security boundary.
+
+## v1.1.0 i200
+
+- Makes Direct EUD Feed port 4242 bidirectional for validated EUD PLI while keeping general inbound CoT disabled and command-free.
+- Relays accepted ground EUD PLI immediately to all other connected EUDs without echoing it to the sender.
+- Adds a UID-keyed live PLI cache, immediate new-client seeding, 10-second live replay, and 180-second source expiry.
+- Supports normal ATAK PLI and TAK Rig selectable MIL-STD-2525C ground vehicle PLI such as `a-f-G-E-V-C-J-M`.
+- Records accepted PLI through the existing Replay EUD source and suppresses live PLI relay during Replay playback.
+- Preserves the existing Priority Callsign validation/center path without double-applying position validation.
+- Adds Direct Feed relay status/diagnostics and regression tests for sender exclusion, cache replay, heartbeat/non-EUD rejection, stale expiry, and the general-inbound security boundary.
+
+## v1.1.0 i199
+
+- Fixes the live-confirmed i198 rolling-retention defect that pruned all 1,249 Replay state checkpoints and then falsely reported READY.
+- Makes checkpoint pruning fail-safe when current period bounds are missing, ambiguous, stale, or would erase an active period's complete checkpoint set.
+- Reassociates legacy/unassigned checkpoints to the durable current recording identity by safe retained-time containment instead of deleting them because an old rolling start anchor changed.
+- Derives State Checkpoints READY from actual per-period usable coverage; zero checkpoints for an active recording now reports COVERAGE GAP.
+- Builds full checkpoint repairs into a shadow SQLite generation and atomically publishes only a complete validated replacement, preserving the prior live checkpoint set on any rebuild failure.
+- Validates the shadow generation against the latest retained period bounds immediately before publish so recording/retention may continue during a long rebuild.
+- Keeps Jump read-only: Jump never starts a full checkpoint rebuild and returns an explicit coverage-gap response when repair is genuinely required.
+- Adds destructive-prune, false-READY, legacy-anchor migration, shadow-rebuild failure, atomic publish, and Jump-no-rebuild regressions.
+
+## v1.1.0 i198
+
+- Preserves Replay state checkpoints across retention-driven start-boundary changes by binding checkpoints to durable recording identity.
+- Stops Jump/Search state-at-time requests from starting full checkpoint rebuilds.
+- Retention now prunes only expired checkpoints and keeps all retained-window checkpoints available.
+- Adds incremental `EXTENDING` / `PRUNING` checkpoint maintenance states.
+- Resets rebuild progress to 0% and reports granular checkpoint-count progress.
+- Adds a rolling-retention regression matching the observed READY -> REBUILDING -> 0 checkpoints Jump failure.
+
+## v1.1.0 i197
+
+- Adds the auto-refreshing Replay Index Status panel to the Replay Mode Playback card.
+- Shows Period Index, Search Index, and State Checkpoint readiness independently.
+- Shows Search rebuild progress/chunk coverage, indexed identity/alias counts, checkpoint count, and last successful Search-index completion time.
+- Keeps the panel informational only; status polling never initiates Replay maintenance.
+- Preserves i196 non-blocking Replay maintenance and persistent recording identity behavior.
+
+## v1.1.0 i196
+
+- Decouples lightweight Replay period-index readiness from Search and state-checkpoint maintenance so `/periods` remains responsive while large archives are prepared.
+- Runs Search and checkpoint rebuilds independently in singleton background workers.
+- Makes `/state` return a bounded rebuilding response instead of blocking behind checkpoint maintenance.
+- Moves checkpoint compression outside the shared Replay index lock and shortens SQLite write transactions.
+- Upgrades Replay period identity persistence to schema v6 with durable recording/session lineage and aliases that survive index boundary reconciliation.
+- Adds regression coverage for checkpoint lock contention, duplicate maintenance ownership, fast period listing, and period-ID survival after a rebuilt start-boundary shift.
+
+## v1.1.0 i195
+
+- Added persistent Replay state checkpoints and the read-only `/api/replay/v1/state` endpoint.
+- Arbitrary state-at-time requests resolve from the nearest 15-minute checkpoint plus a bounded event delta.
+- Existing recordings receive checkpoints during Replay index rebuild/repair; active recordings extend checkpoints asynchronously.
+- State snapshots honor CoT delete/stale semantics and preserve i194 stable period identity.
+- Replay index validation now requires state-checkpoint readiness for non-empty recording storage.
+
+## v1.1.0 i194
+
+- Adds persistent stable Replay period identities in the Replay SQLite index.
+- Fixes `Replay period not found` when a selected recording grows or its indexed end boundary changes.
+- Keeps i193 legacy start/end period IDs compatible and prevents cross-period fallback leakage.
+- Returns current period bounds with Replay Search results for TAK Map i623 targeted loading.
+- Adds stable-ID growth, reconciliation, merge, malformed-ID, and no-cross-period regression coverage.
+
+## v1.1.0 i193
+
+- Adds whole-recording Replay Search backed by the persistent Replay SQLite index.
+- Search fields are limited to ADS-B flight/callsign, ICAO/hex, registration, owner/operator, aircraft type/model, EUD callsign/UID, vessel name, and AIS callsign.
+- Preserves historical identity aliases, ranks exact/prefix/contains matches, and returns seekable appearance windows without scanning compressed Replay chunks on each query.
+- Replay index repair/rebuild now repairs search coverage, and recording/deletion/clear operations update the search index incrementally.
+
 # i192
 
 - Enforces NIFC stale time against authoritative WFIGS perimeter timestamps instead of renewing old records on every TAK Gateway refresh.

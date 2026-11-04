@@ -1,6 +1,6 @@
-# TAK Gateway v1.1.0 Public Release - i192 Manifest
+# TAK Gateway v1.1.0 Public Release - i211 Manifest
 
-This release contains 113 files.
+This release contains 136 files.
 
 - `.gitignore`
 - `CHANGELOG.md`
@@ -27,6 +27,7 @@ This release contains 113 files.
 - `app/tak_gateway_nws_raster_fabric.py`
 - `app/tak_gateway_priority_chain.py`
 - `app/tak_gateway_replay.py`
+- `app/tak_gateway_replay_recorder.py`
 - `app/tak_gateway_runtime_common.py`
 - `app/tak_gateway_setup_web.py`
 - `app/tak_gateway_source_extensions.py`
@@ -39,6 +40,7 @@ This release contains 113 files.
 - `docs/ADS-B.md`
 - `docs/ADSB-ICONS.md`
 - `docs/CERTIFICATE-ASSISTANT.md`
+- `docs/CERTIFICATE-FREE-RECEIVING.md`
 - `docs/CERTIFICATES.md`
 - `docs/CONFIG-FILE-SETUP.md`
 - `docs/CONTROLLER-API.md`
@@ -51,8 +53,10 @@ This release contains 113 files.
 - `docs/REPLAY-API.md`
 - `docs/REPLAY-ENROLLMENT.md`
 - `docs/REPLAY-MODE.md`
+- `docs/SECURITY-POLICY.md`
 - `docs/SOURCE-EXTENSIONS.md`
 - `docs/TAK-MAP-ENROLLMENT.md`
+- `docs/TAK-RIG-CERTIFICATE-ENROLLMENT.md`
 - `docs/TAKGATE-ADSB-MILSTD2525C-ICONS-v2.zip`
 - `docs/TAKGATE-GETTING-STARTED-v1.1.0.pdf`
 - `docs/TAKGATE-LINUX-COMMAND-REFERENCE-v1.1.0.pdf`
@@ -72,11 +76,18 @@ This release contains 113 files.
 - `systemd/tak-gateway-meshtastic-geochat.service`
 - `systemd/tak-gateway-setup-web.service`
 - `systemd/tak-input-gateway.service`
+- `systemd/tak-replay-recorder.service`
 - `systemd/tak-source-extensions.service`
+- `tests/test_adsb_fallback_filters_i203.py`
 - `tests/test_ais_icons_timing_i184.py`
 - `tests/test_ais_nws_i161.py`
+- `tests/test_certificate_free_gateway_data_read.py`
+- `tests/test_certificate_management_i209.py`
 - `tests/test_composite_basemap_performance_i159.py`
 - `tests/test_direct_feed_ingest_i183.py`
+- `tests/test_direct_feed_pli_failover_i201.py`
+- `tests/test_direct_feed_pli_relay_i200.py`
+- `tests/test_direct_feed_runtime_ui_i202.py`
 - `tests/test_direct_feed_security_i181.py`
 - `tests/test_external_source_workers_i184.py`
 - `tests/test_gateway_data_source_extensions_i192.py`
@@ -102,11 +113,23 @@ This release contains 113 files.
 - `tests/test_nws_wgs84_projection_i175.py`
 - `tests/test_priority_chain_i186.py`
 - `tests/test_priority_chain_i187.py`
-- `tests/test_release_i192.py`
+- `tests/test_release_i197.py`
+- `tests/test_replay_checkpoint_safety_i199.py`
+- `tests/test_replay_continuity_i204.py`
 - `tests/test_replay_index_install_i184.py`
 - `tests/test_replay_index_rebuild_i185.py`
+- `tests/test_replay_index_status_i197.py`
 - `tests/test_replay_index_ui_i185.py`
+- `tests/test_replay_maintenance_i196.py`
+- `tests/test_replay_management_adsb_i206.py`
+- `tests/test_replay_period_identity_i194.py`
 - `tests/test_replay_period_index_i160.py`
+- `tests/test_replay_retention_i205.py`
+- `tests/test_replay_rolling_checkpoints_i198.py`
+- `tests/test_replay_search_i193.py`
+- `tests/test_replay_state_i195.py`
+- `tests/test_replay_webgui_i207.py`
+- `tests/test_security_policy_i208.py`
 - `tests/test_source_extension_analyzer_i190.py`
 - `tests/test_source_extension_builder_i190.py`
 - `tests/test_source_extension_edit_state_i190.py`

@@ -1622,7 +1622,7 @@ def usgs_earthquake_to_cot(feature: Dict[str, Any], stale_seconds: int, distance
         f'<color argb="{xml_attr(style["argb"])}" value="{xml_attr(style["hex"])}"/>'
         f'<usericon iconsetpath="COT_MAPPING_SPOTMAP/b-m-p-s-m/{xml_attr(style["argb"])}"/>'
         f'<archive value="false"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="usgs_earthquakes" adapter="usgs-fdsn-event-geojson" '
         f'magnitude="{xml_attr("" if mag is None else f"{mag:.1f}")}" '
         f'event_id="{xml_attr(feature.get("id") or "")}" updated="{xml_attr(updated)}"/>'
@@ -4979,7 +4979,7 @@ def nws_alert_polygon_to_cot(
         f'<labels_on value="false"/>'
         f'<archive value="false"/>'
         f'{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nws_alerts" adapter="nws-shared-gaussian-raster-fabric-renderer" '
         f'render="atak_closed_link_polygon_center_label_canonical_coverage" alert_id="{xml_attr(alert_id)}" event="{xml_attr(event)}" area="{xml_attr(area)}" '
         f'rank="{rank}" rank_label="{xml_attr(rank_label)}" color="{xml_attr(color["name"])}" '
@@ -6804,7 +6804,7 @@ def nifc_perimeter_to_cot(feature: Dict[str, Any], stale_seconds: int, distance_
         f'<labels_on value="{str(label_visible).lower()}"/>'
         f'<archive value="false"/>'
         f'{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nifc_fire_perimeters" adapter="wfigs-current-perimeters" '
         f'render="atak_closed_link_polygon_incident_child" gateway_data_component="true" incident_uid="{xml_attr(effective_incident_uid)}" '
         f'incident_name="{xml_attr(name)}" incident_type="{xml_attr(code)}" '
@@ -7935,7 +7935,7 @@ def ais_vessel_to_cot(vessel: Dict[str, Any], stale_seconds: int, distance_miles
         f'<status readiness="true"/>'
         f'<track course="" speed="{xml_attr(speed_attr)}"/>'
         f'<archive value="false"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="ais_vessels" adapter="aisstream-websocket-collection" symbol="{xml_attr(vessel_class_attr)}" cot_type="{xml_attr(cot_type)}" ais_type_code="{xml_attr(ais_type_code_attr)}" mmsi="{xml_attr(mmsi)}" speed_kn="{xml_attr(speed_attr)}" course_deg="{xml_attr(course_attr)}" watchlisted="{xml_attr(watch_attr)}" icon_variant="{xml_attr(icon_variant)}" icon_asset="{xml_attr(icon_asset)}" icon_width="{xml_attr(icon_width)}" icon_height="{xml_attr(icon_height)}" icon_rotate="false"/>'
         f'</detail></event>'
     )
@@ -8238,7 +8238,7 @@ def nasa_firms_detection_to_cot(sensor: str, row: Dict[str, Any], conf_class: st
         f'<color argb="{xml_attr(color["argb"])}" value="{xml_attr(color.get("hex", "#9C27B0"))}"/>'
         f'<usericon iconsetpath="COT_MAPPING_SPOTMAP/b-m-p-s-m/{xml_attr(color["argb"])}"/>'
         f'<archive value="false"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nasa_firms" adapter="firms-area-csv-active-fire" sensor="{xml_attr(sensor)}" '
         f'confidence="{xml_attr(conf_class)}" raw_confidence="{xml_attr(firms_row_text(row, "confidence"))}" '
         f'frp_mw="{xml_attr("" if frp is None else f"{frp:g}")}" acquired="{xml_attr(acquired.isoformat(timespec="minutes") if acquired else "")}"/>'
@@ -9192,7 +9192,7 @@ def nhc_direct_wind_ring_to_cot(storm: Dict[str, Any], ring: List[Tuple[float, f
         f'<detail><contact callsign="{xml_attr(callsign)}"/>'
         f'<remarks>{xml_text(remarks)}</remarks><strokeColor value="{xml_attr(color["stroke_argb"])}"/><strokeWeight value="3.0"/>'
         f'<strokeStyle value="solid"/><fillColor value="{xml_attr(fill_argb)}"/><labels_on value="false"/><archive value="false"/>{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="wind-radii" threshold_kt="{int(kt)}" geometry_source="official-kml" vertices="{len(closed)}" original_vertices="{original}" source_url="{xml_attr(source_url)}"/>'
         f'</detail></event>'
     )
@@ -9268,7 +9268,7 @@ def nhc_wind_radii_to_cot(storm: Dict[str, Any], lat: float, lon: float, kt: int
         f'<detail><contact callsign="{xml_attr(callsign)}"/>'
         f'<remarks>{xml_text(remarks)}</remarks><strokeColor value="{xml_attr(color["stroke_argb"])}"/><strokeWeight value="3.0"/>'
         f'<strokeStyle value="solid"/><fillColor value="{xml_attr(fill_argb)}"/><labels_on value="false"/><archive value="false"/>{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="wind-radii" threshold_kt="{int(kt)}" ne_nm="{float(quads_nm.get("NE",0) or 0):.0f}" se_nm="{float(quads_nm.get("SE",0) or 0):.0f}" sw_nm="{float(quads_nm.get("SW",0) or 0):.0f}" nw_nm="{float(quads_nm.get("NW",0) or 0):.0f}" vertices="{len(closed)}" original_vertices="{original}"/>'
         f'</detail></event>'
     )
@@ -9290,7 +9290,7 @@ def nhc_center_to_cot(storm: Dict[str, Any], lat: float, lon: float, stale_secon
         f'<status readiness="true"/>'
         f'<color argb="{xml_attr(color["argb"])}" value="{xml_attr(color["hex"])}"/>'
         f'<archive value="false"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="center"/>'
         f'</detail></event>'
     )
@@ -9329,7 +9329,7 @@ def nhc_track_point_to_cot(storm: Dict[str, Any], feature: Dict[str, Any], idx: 
         f'<color argb="{xml_attr(NHC_FORECAST_POINT_ARGB)}" value="{xml_attr(NHC_FORECAST_POINT_HEX)}"/>'
         f'<usericon iconsetpath="COT_MAPPING_SPOTMAP/b-m-p-s-m/{xml_attr(NHC_FORECAST_POINT_ARGB)}"/>'
         f'<archive value="false"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="forecast-point" forecast_hour="{xml_attr(forecast_hour if forecast_hour is not None else "")}" forecast_label="{xml_attr(forecast_label)}"/>'
         f'</detail></event>'
     )
@@ -9573,7 +9573,7 @@ def nhc_cone_to_cot(storm: Dict[str, Any], ring: List[Tuple[float, float]], stal
         f'<detail><contact callsign="{xml_attr(safe_short_text(("TEST " if test_sample else "") + "NHC Forecast Area: " + nhc_storm_name(storm), 64))}"/>'
         f'<remarks>{xml_text(remarks)}</remarks><strokeColor value="{xml_attr(NHC_CONE_STROKE_ARGB)}"/><strokeWeight value="3.0"/>'
         f'<strokeStyle value="solid"/><fillColor value="{xml_attr(fill_argb)}"/><labels_on value="false"/><archive value="false"/>{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="forecast-cone-trapezoid" vertices="4" forecast_hour="{end_hour}"/>'
         f'</detail></event>'
     )
@@ -9627,7 +9627,7 @@ def nhc_toa_polygon_to_cot(storm: Dict[str, Any], feature: Dict[str, Any], band_
         f'<detail><contact callsign="{xml_attr(safe_short_text("NHC Arrival: " + nhc_storm_name(storm), 64))}"/>'
         f'<remarks>{xml_text(remarks)}</remarks><strokeColor value="{xml_attr(stroke_argb)}"/><strokeWeight value="2.3"/>'
         f'<strokeStyle value="solid"/><fillColor value="{xml_attr(fill_argb)}"/><labels_on value="false"/><archive value="false"/>{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="arrival-time-band" band_index="{band_index}" transparency_percent="80" vertices="{len(closed)}" original_vertices="{original}"/>'
         f'</detail></event>'
     )
@@ -9667,7 +9667,7 @@ def nhc_toa_contour_to_cot(storm: Dict[str, Any], feature: Dict[str, Any], conto
         f'<detail><contact callsign="{xml_attr(label)}"/><remarks>{xml_text(remarks)}</remarks>'
         f'<strokeColor value="{xml_attr(stroke_argb)}"/><strokeWeight value="2.0"/><strokeStyle value="solid"/>'
         f'<fillColor value="0"/><labels_on value="true"/><archive value="false"/>{links}'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i192"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i194"/>'
         f'<takgateway_external source="nhc_tropical" adapter="nhc-currentstorms" storm_id="{xml_attr(sid)}" product="arrival-time-contour" contour_index="{contour_index}" original_vertices="{original}"/>'
         f'</detail></event>'
     )
@@ -10983,7 +10983,7 @@ def run_external_coordinator() -> int:
     worker_started: Dict[str, float] = {}
     next_due: Dict[str, float] = {}
     launch_count: Dict[str, int] = {}
-    log("External Sources i192 coordinator starting with isolated no-overlap workers for every live source.")
+    log("External Sources i211 coordinator starting with isolated no-overlap workers for every live source.")
     while True:
         loop_started = time.monotonic()
         try:

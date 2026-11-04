@@ -433,6 +433,7 @@ fi
 # Runtime services are safe to start even when their feature is disabled; disabled features sleep and report status.
 systemctl enable --now tak-direct-feed.service >/dev/null 2>&1 || true
 systemctl enable --now tak-input-gateway.service >/dev/null 2>&1 || true
+systemctl enable --now tak-replay-recorder.service >/dev/null 2>&1 || true
 systemctl enable --now tak-fallback-manager.service >/dev/null 2>&1 || true
 systemctl enable --now tak-gateway-meshtastic-geochat.service >/dev/null 2>&1 || true
 systemctl enable --now tak-external-sources.service >/dev/null 2>&1 || true
@@ -452,6 +453,7 @@ fi
 # Ensure package upgrades reload the just-copied runtime code.
 systemctl restart tak-direct-feed.service >/dev/null 2>&1 || true
 systemctl restart tak-input-gateway.service >/dev/null 2>&1 || true
+systemctl restart tak-replay-recorder.service >/dev/null 2>&1 || true
 systemctl restart tak-fallback-manager.service >/dev/null 2>&1 || true
 systemctl restart tak-gateway-meshtastic-geochat.service >/dev/null 2>&1 || true
 systemctl restart tak-external-sources.service >/dev/null 2>&1 || true
@@ -495,6 +497,19 @@ if [[ "${SOURCE_EXTENSIONS_READY}" != "true" ]]; then
   echo "Check: sudo systemctl status tak-source-extensions --no-pager" >&2
 fi
 
+REPLAY_RECORDER_READY="false"
+for _ in $(seq 1 30); do
+  if systemctl is-active --quiet tak-replay-recorder.service 2>/dev/null; then
+    REPLAY_RECORDER_READY="true"
+    break
+  fi
+  sleep 1
+done
+if [[ "${REPLAY_RECORDER_READY}" != "true" ]]; then
+  echo "WARNING: Replay continuity watchdog did not become active within 30 seconds." >&2
+  echo "Check: sudo systemctl status tak-replay-recorder --no-pager" >&2
+fi
+
 REPLAY_STORAGE_FILE_COUNT_AFTER="0"
 REPLAY_STORAGE_SIZE_AFTER="0 B"
 if [[ -d "${REPLAY_STORAGE_DIR}" ]]; then
@@ -528,7 +543,7 @@ Setup:
 
    sudo tak-gateway setup-web start
 
-Web GUI secure authentication setup:
+Web GUI authentication setup (Linux login required; browser certificate optional):
    sudo usermod -aG tak-gateway-admins <linux-user>
    sudo tak-gateway-auth create-client-cert admin-laptop
    sudo tak-gateway-auth configure-nginx
@@ -538,7 +553,7 @@ If Chrome reports ERR_CERT_COMMON_NAME_INVALID, regenerate only the Web GUI serv
    sudo tak-gateway-auth regenerate-server-cert --ip <server-ip>
 
 TAK Map server enrollment:
-   Open the secure Setup Web GUI and run Configure TAK Map Enrollment.
+   Open the secure Setup Web GUI and run Configure Security (advanced TAK Map Enrollment remains available).
 
 Before auth setup is complete, use the printed HTTP setup URL.
 After auth setup is complete, use: https://<server-ip>:9443/setup
@@ -547,6 +562,7 @@ The setup web GUI includes Getting Started and Command Reference menu.
 Runtime services installed:
    tak-direct-feed.service
    tak-input-gateway.service
+   tak-replay-recorder.service
    tak-gateway-meshtastic-geochat.service
    tak-fallback-manager.service
    tak-external-sources.service

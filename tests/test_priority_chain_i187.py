@@ -119,7 +119,7 @@ def test_release_manifest_has_current_tests():
     manifest = (ROOT / "MANIFEST.md").read_text()
     # This assertion becomes active after release manifest generation.
     assert "tests/test_priority_chain_i187.py" in manifest
-    assert "tests/test_release_i192.py" in manifest
+    assert "tests/test_release_i197.py" in manifest
 
 
 if __name__ == "__main__":

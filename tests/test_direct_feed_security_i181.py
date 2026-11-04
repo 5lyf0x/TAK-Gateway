@@ -23,7 +23,7 @@ def run_client(allow):
     original=direct.process_inbound_cot
     direct.process_inbound_cot=lambda data, peer: seen.append((data,peer))
     try:
-        direct.handle_client(sock, ("127.0.0.2", 12345), allow)
+        direct.handle_client(sock, ("127.0.0.2", 12345), allow, False, False)
     finally:
         direct.process_inbound_cot=original
     return sock, seen

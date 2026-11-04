@@ -1,16 +1,12 @@
 # Web GUI Secure Authentication
 
-TAK Gateway Web GUI authentication uses one secure model:
-
-```text
-Client Certificate + Linux User
-```
+TAK Gateway Web GUI requires an authorized Linux/PAM login. By default, no browser/client certificate is required. **Configure Security** lets administrators make client certificates mandatory for each supported downstream connection. HTTPS still requires a server certificate.
 
 Access requires:
 
-1. A trusted TAK Gateway Web GUI browser/client certificate.
-2. A valid Linux username/password on the TAK Gateway server.
-3. Membership in the `tak-gateway-admins` Linux group.
+1. A valid Linux username/password on the TAK Gateway server.
+2. Membership in the `tak-gateway-admins` Linux group.
+3. A trusted TAK Gateway Web GUI browser/client certificate, only if enabled in **Configure Security**.
 
 ## Secure Web GUI URL
 
@@ -20,7 +16,7 @@ The secure Web GUI uses nginx as the HTTPS frontend:
 https://<server-ip>:9443/setup
 ```
 
-TAK Gateway intentionally uses port `9443` instead of `443` so it does not conflict with systems that already use port `443` for SSH or another service. nginx verifies the browser/client certificate, then proxies verified requests to the local setup-web backend.
+TAK Gateway intentionally uses port `9443` instead of `443` so it does not conflict with systems that already use port `443` for SSH or another service. nginx accepts HTTPS connections with or without a browser/client certificate, and the backend enforces the configured certificate requirement for each endpoint. Portal administration always requires an authorized Linux/PAM session.
 
 ## Add authorized Linux users
 
@@ -110,7 +106,7 @@ Server cert covers current IPs: yes/no
 Setup complete: yes/no
 ```
 
-Setup is not considered complete unless the client certificate + Linux user requirements are complete, the nginx secure frontend is ready, and the Web GUI server HTTPS certificate covers the current server IPs.
+Setup requires a Linux administrator group/user, client CA (for optional client enrollment), acknowledged recovery process, and a working HTTPS frontend. A browser/client certificate is required for setup completion only when that requirement is enabled in Configure Security.
 
 ## List certificates
 

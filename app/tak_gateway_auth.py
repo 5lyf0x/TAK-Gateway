@@ -33,6 +33,7 @@ AUTH_CA_DIR = AUTH_DIR / "ca"
 AUTH_CLIENTS_DIR = AUTH_DIR / "clients"
 AUTH_REPLAY_CLIENTS_DIR = AUTH_DIR / "replay-clients"
 AUTH_TAK_MAP_CLIENTS_DIR = AUTH_DIR / "tak-map-clients"
+AUTH_TAK_RIG_CLIENTS_DIR = AUTH_DIR / "tak-rig-clients"
 AUTH_EXPORTS_DIR = AUTH_DIR / "exports"
 AUTH_STATE_FILE = STATE_DIR / "webgui-auth-state.json"
 AUTH_GROUP = "tak-gateway-admins"
@@ -51,13 +52,43 @@ BACKEND_PORT = 8090
 CA_SUBJECT = "/CN=TAK Gateway Web GUI Client CA"
 CERT_DAYS = 3650
 
+# An absent policy means no client certificate is needed for the portal or
+# trusted-network Gateway Data GETs. Replay archives and control remain
+# certificate-protected until an authorized administrator changes their mode.
+SECURITY_CERT_DEFAULTS = {
+    "web_portal": False,
+    "gateway_data": False,
+    "replay_api": True,
+    "controller_api": True,
+}
+
+
+def security_policy() -> Dict[str, bool]:
+    saved = load_state().get("certificate_required", {})
+    saved = saved if isinstance(saved, dict) else {}
+    return {key: saved[key] if type(saved.get(key)) is bool else default
+            for key, default in SECURITY_CERT_DEFAULTS.items()}
+
+
+def save_security_policy(values: Dict[str, bool]) -> Dict[str, bool]:
+    require_root()
+    if set(values) != set(SECURITY_CERT_DEFAULTS) or any(type(value) is not bool for value in values.values()):
+        raise ValueError("Invalid security policy values.")
+    if values["web_portal"] and not any(not c.get("revoked") for c in list_client_certs()):
+        raise ValueError("Create a valid Web GUI client certificate before requiring certificates for the portal.")
+    state = load_state()
+    state["certificate_required"] = dict(values)
+    save_state(state)
+    return security_policy()
+
+
 
 def is_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def ensure_dirs() -> None:
-    for path in (ETC_DIR, STATE_DIR, AUTH_DIR, AUTH_CA_DIR, AUTH_CLIENTS_DIR, AUTH_REPLAY_CLIENTS_DIR, AUTH_TAK_MAP_CLIENTS_DIR, AUTH_EXPORTS_DIR):
+    for path in (ETC_DIR, STATE_DIR, AUTH_DIR, AUTH_CA_DIR, AUTH_CLIENTS_DIR, AUTH_REPLAY_CLIENTS_DIR, AUTH_TAK_MAP_CLIENTS_DIR, AUTH_TAK_RIG_CLIENTS_DIR, AUTH_EXPORTS_DIR):
         path.mkdir(parents=True, exist_ok=True)
     chmods = {
         AUTH_DIR: 0o700,
@@ -65,6 +96,7 @@ def ensure_dirs() -> None:
         AUTH_CLIENTS_DIR: 0o700,
         AUTH_REPLAY_CLIENTS_DIR: 0o700,
         AUTH_TAK_MAP_CLIENTS_DIR: 0o700,
+        AUTH_TAK_RIG_CLIENTS_DIR: 0o700,
         AUTH_EXPORTS_DIR: 0o700,
         STATE_DIR: 0o750,
     }
@@ -458,6 +490,7 @@ def create_client_cert(name: str, p12_password: str = "") -> Dict[str, str]:
         except Exception:
             pass
     fingerprint = cert_fingerprint(crt)
+    sha1_fingerprint = cert_fingerprint(crt, "sha1")
     state = load_state()
     certs = state.setdefault("client_certs", {})
     certs[cname] = {
@@ -466,6 +499,7 @@ def create_client_cert(name: str, p12_password: str = "") -> Dict[str, str]:
         "private_key": str(key),
         "p12": str(p12),
         "fingerprint_sha256": fingerprint,
+        "fingerprint_sha1": sha1_fingerprint,
         "created_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "revoked": False,
     }
@@ -496,6 +530,8 @@ def list_client_certs() -> List[Dict[str, Any]]:
     # Include files if registry is missing.
     for p12 in sorted(AUTH_EXPORTS_DIR.glob("*.p12")):
         name = p12.stem
+        if name.startswith(("replay-", "controller-", "tak-rig-")):
+            continue
         if not any(item.get("name") == name for item in items):
             items.append({"name": name, "p12": str(p12), "revoked": False})
     return items
@@ -601,24 +637,9 @@ def list_replay_client_certs() -> List[Dict[str, Any]]:
 
 
 def replay_client_authorized(fingerprint: str = "", common_name: str = "") -> bool:
-    def norm_fp(value: Any) -> str:
-        return re.sub(r"[^A-Fa-f0-9]", "", str(value or "")).upper()
-    fp = norm_fp(fingerprint)
-    try:
-        cn = safe_name(common_name) if str(common_name or "").strip() else ""
-    except Exception:
-        cn = ""
-    for item in list_replay_client_certs():
-        if item.get("revoked") or item.get("enabled") is False:
-            continue
-        if str(item.get("scope") or "replay-read") != "replay-read":
-            continue
-        allowed_fps = (norm_fp(item.get("fingerprint_sha1")), norm_fp(item.get("fingerprint_sha256")))
-        if fp and fp in allowed_fps:
-            return True
-        if cn and cn in (str(item.get("common_name") or ""), str(item.get("name") or "")):
-            return True
-    return False
+    return any(item.get("scope", "replay-read") == "replay-read"
+               and _identity_match(item, fingerprint, common_name)
+               for item in list_replay_client_certs())
 
 
 def revoke_replay_client_cert(name: str) -> None:
@@ -637,6 +658,200 @@ def revoke_replay_client_cert(name: str) -> None:
             clients[cname]["revoked_p12"] = str(revoked)
     save_state(state)
 
+
+
+
+def _normalized_fingerprint(value: Any) -> str:
+    return re.sub(r"[^0-9A-Fa-f]", "", str(value or "")).upper()
+
+
+def _identity_match(item: Dict[str, Any], fingerprint: str, common_name: str = "") -> bool:
+    """When TLS supplies a fingerprint, *never* fall back to a matching CN.
+
+    A revoked cert must not be accepted merely because another cert with the
+    same subject was issued later. CN fallback remains only for old deployments
+    where a trusted TLS frontend did not provide a fingerprint.
+    """
+    if item.get("revoked") or item.get("enabled") is False:
+        return False
+    fp = _normalized_fingerprint(fingerprint)
+    known = {_normalized_fingerprint(item.get("fingerprint_sha1")),
+             _normalized_fingerprint(item.get("fingerprint_sha256"))} - {""}
+    if fp:
+        return fp in known
+    if known:
+        return False
+    return bool(common_name and common_name in
+                (str(item.get("common_name") or ""), str(item.get("name") or "")))
+
+
+def create_tak_rig_client_cert(name: str, p12_password: str, gateway_url: str) -> Dict[str, str]:
+    """Issue a TAK Rig read-only identity and password-protected Android P12.
+
+    The P12 contains the private key and signed client certificate. The CA
+    certificate and nonsecret connection metadata are packaged at download
+    time by the authenticated Web Portal; no private key is included in JSON.
+    """
+    require_auth_admin_or_root()
+    cname = safe_name(name)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", cname) or cname != name.strip():
+        raise ValueError("Device name must be 1-64 characters using only letters, numbers, ., _ or -.")
+    if not isinstance(p12_password, str) or len(p12_password) < 12 or len(p12_password) > 256:
+        raise ValueError("Set a unique PKCS#12 password of at least 12 characters.")
+    base = (gateway_url or "").strip().rstrip("/")
+    from urllib.parse import urlsplit
+    address = urlsplit(base)
+    if address.scheme != "https" or not address.hostname or address.username or address.password or address.path or address.query or address.fragment:
+        raise ValueError("Gateway URL must be an HTTPS host and optional port, without paths or credentials.")
+    ensure_ca()
+    state = load_state()
+    clients = state.get("tak_rig_clients") or {}
+    if cname in clients:
+        raise ValueError("Device label already exists. To replace a revoked device, choose a new unique name.")
+    subject_cn = "tak-rig-" + cname
+    client_path = AUTH_TAK_RIG_CLIENTS_DIR / cname
+    if client_path.exists() and any(client_path.iterdir()):
+        raise ValueError("Existing device key files found. Choose a new unique device name.")
+    client_path.mkdir(parents=True, exist_ok=True)
+    os.chmod(client_path, 0o700)
+    key = client_path / "client.key"
+    csr = client_path / "client.csr"
+    crt = client_path / "client.crt"
+    ext = client_path / "client.ext"
+    p12 = AUTH_EXPORTS_DIR / f"tak-rig-{cname}.p12"
+    if p12.exists():
+        raise ValueError("An export with this device name already exists. Choose a new name.")
+    connection = client_path / "connection.json"
+    ext.write_text("extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n")
+    for cmd in (
+        ["openssl", "genrsa", "-out", str(key), "3072"],
+        ["openssl", "req", "-new", "-key", str(key), "-out", str(csr), "-subj", f"/CN={subject_cn}"],
+        ["openssl", "x509", "-req", "-in", str(csr), "-CA", str(CA_CERT), "-CAkey", str(CA_KEY), "-CAcreateserial", "-out", str(crt), "-days", str(CERT_DAYS), "-sha256", "-extfile", str(ext)],
+        ["openssl", "pkcs12", "-export", "-out", str(p12), "-inkey", str(key), "-in", str(crt), "-certfile", str(CA_CERT), "-name", subject_cn, "-passout", "stdin"],
+    ):
+        # Do not put the secret in command-line arguments or logs.
+        proc = run(cmd, input_text=(p12_password + "\n") if cmd[1] == "pkcs12" else None)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or "TAK Rig certificate generation failed.")
+    connection_data = {
+        "schema_version": 1,
+        "device_name": cname,
+        "role": "tak-rig-read-only",
+        "gateway_url": base,
+        "gateway_data_api_base": base + "/api/external-sources/v1",
+        "replay_api_base": base + "/api/replay/v1",
+        "client_certificate_p12": p12.name,
+        "gateway_ca_certificate": "tak-gateway-ca.crt",
+        "certificate_password": "entered during issuance; not stored in this bundle",
+        "capabilities": ["gateway-data-read", "replay-read"],
+        "controller_api_access": False,
+        "note": "Connection settings are reference data, not a TAK Rig auto-import format.",
+    }
+    connection.write_text(json.dumps(connection_data, indent=2, sort_keys=True) + "\n")
+    for item in (key, csr, crt, ext, p12, connection):
+        os.chmod(item, 0o600)
+    fingerprint_sha1, fingerprint_sha256 = cert_fingerprint(crt, "sha1"), cert_fingerprint(crt, "sha256")
+    if not fingerprint_sha1 or not fingerprint_sha256:
+        raise RuntimeError("Certificate fingerprint could not be verified.")
+    clients[cname] = {
+        "name": cname, "common_name": subject_cn, "scope": "tak-rig-read-only",
+        "certificate": str(crt), "private_key": str(key), "p12": str(p12),
+        "connection_json": str(connection), "fingerprint_sha1": fingerprint_sha1,
+        "fingerprint_sha256": fingerprint_sha256,
+        "created_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "revoked": False,
+    }
+    state["tak_rig_clients"] = clients
+    save_state(state)
+    return {"name": cname, "p12": str(p12), "crt": str(crt), "connection_json": str(connection),
+            "fingerprint_sha256": fingerprint_sha256, "scope": "tak-rig-read-only"}
+
+
+def list_tak_rig_client_certs() -> List[Dict[str, Any]]:
+    clients = load_state().get("tak_rig_clients", {})
+    return [{"name": name, **meta} for name, meta in sorted(clients.items())
+            if isinstance(meta, dict)] if isinstance(clients, dict) else []
+
+
+def tak_rig_client_authorized(fingerprint: str = "", common_name: str = "") -> bool:
+    # Fingerprint is required; the TAK Rig issuer always stores both hashes.
+    if not _normalized_fingerprint(fingerprint):
+        return False
+    return any(_identity_match(item, fingerprint, common_name)
+               and item.get("scope") == "tak-rig-read-only"
+               for item in list_tak_rig_client_certs())
+
+
+def list_managed_client_certs() -> List[Dict[str, Any]]:
+    """Metadata only: never return raw private keys or P12 passwords to WebUI."""
+    entries: List[Dict[str, Any]] = []
+    for kind, label, loader in (
+        ("web", "Web Portal", list_client_certs),
+        ("tak-map", "TAK Map", list_tak_map_client_certs),
+        ("tak-rig", "TAK Rig", list_tak_rig_client_certs),
+        ("replay", "Replay API", list_replay_client_certs),
+        ("controller", "Controller API", list_controller_client_certs),
+    ):
+        for item in loader():
+            cert_path = Path(str(item.get("certificate") or ""))
+            exp = ""
+            if cert_path.is_file():
+                proc = run(["openssl", "x509", "-enddate", "-noout", "-in", str(cert_path)])
+                if proc.returncode == 0:
+                    exp = (proc.stdout or "").strip().removeprefix("notAfter=")
+            entries.append({
+                "type": kind, "type_label": label,
+                "name": str(item.get("name") or ""),
+                "scope": str(item.get("scope") or ("portal-login" if kind == "web" else "")),
+                "created_at": str(item.get("created_at") or ""),
+                "expires_at": exp,
+                "fingerprint_sha256": str(item.get("fingerprint_sha256") or ""),
+                "revoked": bool(item.get("revoked")),
+                "revoked_at": str(item.get("revoked_at") or ""),
+            })
+    return entries
+
+
+def revoke_managed_client_cert(kind: str, name: str) -> None:
+    require_auth_admin_or_root()
+    cname = safe_name(name)
+    if cname != name or kind not in {"web", "tak-map", "tak-rig", "replay", "controller"}:
+        raise ValueError("Invalid certificate identity.")
+    category_state = {
+        "web": "client_certs", "tak-map": "tak_map_service_clients",
+        "tak-rig": "tak_rig_clients", "replay": "replay_api_clients",
+        "controller": "controller_api_clients",
+    }[kind]
+    state = load_state()
+    registry = state.get(category_state)
+    if not isinstance(registry, dict) or cname not in registry or not isinstance(registry[cname], dict):
+        raise ValueError("Certificate was not found in the managed registry.")
+    if registry[cname].get("revoked"):
+        raise ValueError("Certificate is already revoked.")
+    if kind == "web" and security_policy()["web_portal"]:
+        still_valid = [n for n, m in registry.items() if n != cname and isinstance(m, dict) and not m.get("revoked")]
+        if not still_valid:
+            raise ValueError("Cannot revoke the last browser certificate while portal certificate enforcement is enabled.")
+    if kind == "web":
+        revoke_client_cert(cname)
+        return
+    if kind == "replay":
+        revoke_replay_client_cert(cname)
+        return
+    if kind == "controller":
+        revoke_controller_client_cert(cname)
+        return
+    # TAK Map and TAK Rig revoke by persistent registry flag. The Gateway
+    # authorizers check this flag on *every* request.
+    meta = registry[cname]
+    meta["revoked"] = True
+    meta["revoked_at"] = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    p12 = Path(str(meta.get("p12") or "")) if meta.get("p12") else None
+    if p12 and p12.is_file() and p12.parent == AUTH_EXPORTS_DIR:
+        archived = AUTH_EXPORTS_DIR / f"{p12.stem}.revoked-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.p12"
+        p12.rename(archived)
+        meta["revoked_p12"] = str(archived)
+    save_state(state)
 
 
 def _certificate_is_current(path: Path) -> bool:
@@ -812,18 +1027,9 @@ def list_tak_map_client_certs() -> List[Dict[str, Any]]:
 
 
 def tak_map_client_authorized(fingerprint: str = "", common_name: str = "") -> bool:
-    def norm_fp(value: Any) -> str:
-        return re.sub(r"[^A-Fa-f0-9]", "", str(value or "")).upper()
-    fp = norm_fp(fingerprint)
-    try: cn = safe_name(common_name) if str(common_name or "").strip() else ""
-    except Exception: cn = ""
-    for item in list_tak_map_client_certs():
-        if item.get("revoked") or item.get("enabled") is False or str(item.get("scope") or "") != "tak-map-service":
-            continue
-        allowed = (norm_fp(item.get("fingerprint_sha1")), norm_fp(item.get("fingerprint_sha256")))
-        if fp and fp in allowed: return True
-        if cn and cn in (str(item.get("common_name") or ""), str(item.get("name") or "")): return True
-    return False
+    return any(item.get("scope") == "tak-map-service"
+               and _identity_match(item, fingerprint, common_name)
+               for item in list_tak_map_client_certs())
 
 
 def create_controller_client_cert(name: str, p12_password: str = "", gateway_url: str = "https://<server-ip>:9443") -> Dict[str, str]:
@@ -882,17 +1088,9 @@ def list_controller_client_certs() -> List[Dict[str, Any]]:
 
 
 def controller_client_authorized(fingerprint: str = "", common_name: str = "") -> bool:
-    def norm_fp(value: Any) -> str:
-        return re.sub(r"[^A-Fa-f0-9]", "", str(value or "")).upper()
-    fp = norm_fp(fingerprint)
-    try: cn = safe_name(common_name) if str(common_name or "").strip() else ""
-    except Exception: cn = ""
-    for item in list_controller_client_certs():
-        if item.get("revoked") or item.get("enabled") is False or str(item.get("scope") or "") != "replay-control":
-            continue
-        if fp and fp in (norm_fp(item.get("fingerprint_sha1")), norm_fp(item.get("fingerprint_sha256"))): return True
-        if cn and cn in (str(item.get("common_name") or ""), str(item.get("name") or "")): return True
-    return False
+    return any(item.get("scope") == "replay-control"
+               and _identity_match(item, fingerprint, common_name)
+               for item in list_controller_client_certs())
 
 
 def revoke_controller_client_cert(name: str) -> None:
@@ -910,7 +1108,9 @@ def auth_prerequisites_complete() -> bool:
     users = authorized_linux_users()
     certs = [c for c in list_client_certs() if not c.get("revoked")]
     state = load_state()
-    return bool(group_exists() and users and ca_exists() and certs and state.get("recovery_acknowledged"))
+    return bool(group_exists() and users and ca_exists()
+                and (not security_policy()["web_portal"] or certs)
+                and state.get("recovery_acknowledged"))
 
 
 def nginx_installed() -> bool:
@@ -929,8 +1129,8 @@ server {{
     ssl_certificate_key {SERVER_KEY};
     ssl_client_certificate {CA_CERT};
     # Request a client certificate but do not require one during the TLS
-    # handshake. Public basemap assets are server-authenticated HTTPS only;
-    # every other path enforces successful mTLS below.
+    # handshake. The backend applies configurable certificate requirements
+    # per endpoint; portal sessions still require Linux/PAM authentication.
     ssl_verify_client optional;
     ssl_verify_depth 2;
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -999,8 +1199,26 @@ server {{
         add_header X-TAKGW-Public-Basemap 1 always;
     }}
 
+    # Client-certificate-free Gateway Data reads. The backend checks the actual
+    # client address (as supplied by this trusted proxy) and permits anonymous
+    # reads only from trusted private/VPN networks. Existing authorized mTLS
+    # clients continue to work from any network. No admin/control routes here.
+    location ^~ /api/external-sources/v1/ {{
+        limit_except GET {{ deny all; }}
+        proxy_pass http://{BACKEND_HOST}:{BACKEND_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-TAKGW-Secure-Proxy 1;
+        proxy_set_header X-TAKGW-Gateway-Data-Read 1;
+        proxy_set_header X-SSL-Client-Verify $ssl_client_verify;
+        proxy_set_header X-SSL-Client-S-DN $ssl_client_s_dn;
+        proxy_set_header X-SSL-Client-Fingerprint $ssl_client_fingerprint;
+    }}
+
     location / {{
-        if ($ssl_client_verify != SUCCESS) {{ return 403; }}
         proxy_pass http://{BACKEND_HOST}:{BACKEND_PORT};
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
@@ -1089,7 +1307,7 @@ def configure_nginx(port: int = SECURE_FRONTEND_PORT, restart: bool = True, *, e
         "activation": activation,
         "configured_at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
-    state["auth_mode"] = "client-cert-linux-user"
+    state["auth_mode"] = "client-cert-linux-user" if security_policy()["web_portal"] else "linux-user-session"
     save_state(state)
     return state["secure_frontend"]
 
@@ -1117,7 +1335,7 @@ def acknowledge_recovery() -> None:
     require_root()
     state = load_state()
     state["recovery_acknowledged"] = True
-    state["auth_mode"] = "client-cert-linux-user"
+    state["auth_mode"] = "client-cert-linux-user" if security_policy()["web_portal"] else "linux-user-session"
     save_state(state)
 
 
@@ -1136,7 +1354,9 @@ def status() -> Dict[str, Any]:
     certs = [c for c in list_client_certs() if not c.get("revoked")]
     state = load_state()
     recovery_ack = bool(state.get("recovery_acknowledged"))
-    prereq_complete = bool(group_exists() and users and ca_exists() and certs and recovery_ack)
+    policy = security_policy()
+    prereq_complete = bool(group_exists() and users and ca_exists() and recovery_ack
+                           and (not policy["web_portal"] or certs))
     frontend_ready = secure_frontend_ready() if prereq_complete else False
     complete = bool(prereq_complete and frontend_ready)
     if bool(state.get("setup_complete")) != complete:
@@ -1147,7 +1367,8 @@ def status() -> Dict[str, Any]:
         except Exception:
             pass
     return {
-        "auth_mode": "client-cert-linux-user",
+        "auth_mode": "client-cert-linux-user" if policy["web_portal"] else "linux-user-session",
+        "certificate_required": policy,
         "group": AUTH_GROUP,
         "group_exists": group_exists(),
         "authorized_users": users,
@@ -1185,7 +1406,8 @@ def print_status(args: argparse.Namespace) -> int:
         return 0
     print("TAK Gateway Web GUI Authentication")
     print("===================================")
-    print("Mode: Client Certificate + Linux User")
+    print(f"Mode: {data['auth_mode']}")
+    print("Client certificate settings: " + ", ".join(f"{key}={int(value)}" for key, value in data["certificate_required"].items()))
     print(f"Group exists: {'yes' if data['group_exists'] else 'no'} ({AUTH_GROUP})")
     print(f"Authorized non-root users: {', '.join(data['authorized_users']) if data['authorized_users'] else 'none'}")
     print(f"Client CA exists: {'yes' if data['client_ca_exists'] else 'no'}")
