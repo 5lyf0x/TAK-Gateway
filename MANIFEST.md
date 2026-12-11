@@ -1,12 +1,14 @@
-# TAK Gateway v1.1.0 Public Release - i211 Manifest
+# TAK Gateway v1.1.0 Public Release - i215 Manifest
 
-This release contains 136 files.
+This release contains 146 source and static asset files.
 
 - `.gitignore`
 - `CHANGELOG.md`
 - `ITERATION`
 - `MANIFEST.md`
 - `README.md`
+- `RELEASE_NOTES_I214.md`
+- `RELEASE_NOTES_I215.md`
 - `VERSION`
 - `app/assets/ais-civil.png`
 - `app/assets/ais-law.png`
@@ -18,7 +20,9 @@ This release contains 136 files.
 - `app/tak_direct_feed.py`
 - `app/tak_external_sources.py`
 - `app/tak_fallback_manager.py`
+- `app/tak_gateway_ais_fusion.py`
 - `app/tak_gateway_auth.py`
+- `app/tak_gateway_backup.py`
 - `app/tak_gateway_basemaps.py`
 - `app/tak_gateway_cli.py`
 - `app/tak_gateway_geos314.py`
@@ -39,6 +43,7 @@ This release contains 136 files.
 - `bin/tak-gateway-auth`
 - `docs/ADS-B.md`
 - `docs/ADSB-ICONS.md`
+- `docs/BACKUP-RESTORE.md`
 - `docs/CERTIFICATE-ASSISTANT.md`
 - `docs/CERTIFICATE-FREE-RECEIVING.md`
 - `docs/CERTIFICATES.md`
@@ -79,6 +84,7 @@ This release contains 136 files.
 - `systemd/tak-replay-recorder.service`
 - `systemd/tak-source-extensions.service`
 - `tests/test_adsb_fallback_filters_i203.py`
+- `tests/test_ais_dual_source_i214.py`
 - `tests/test_ais_icons_timing_i184.py`
 - `tests/test_ais_nws_i161.py`
 - `tests/test_certificate_free_gateway_data_read.py`
@@ -90,12 +96,15 @@ This release contains 136 files.
 - `tests/test_direct_feed_runtime_ui_i202.py`
 - `tests/test_direct_feed_security_i181.py`
 - `tests/test_external_source_workers_i184.py`
+- `tests/test_gateway_backup_web_auth.py`
 - `tests/test_gateway_data_source_extensions_i192.py`
 - `tests/test_gateway_data_tombstones_i170.py`
 - `tests/test_gateway_geometry_validation_i166.py`
+- `tests/test_gateway_portable_backup.py`
 - `tests/test_geos314_runtime_i167.py`
 - `tests/test_meshtastic_bridge_i181.py`
 - `tests/test_nginx_direct_basemaps_i158.py`
+- `tests/test_nhc_current_circle_i212.py`
 - `tests/test_nhc_lifecycle_i160.py`
 - `tests/test_nifc_grouping_i184.py`
 - `tests/test_nifc_stale_lifecycle_i192.py`
@@ -116,6 +125,7 @@ This release contains 136 files.
 - `tests/test_release_i197.py`
 - `tests/test_replay_checkpoint_safety_i199.py`
 - `tests/test_replay_continuity_i204.py`
+- `tests/test_replay_daily_entries_i213.py`
 - `tests/test_replay_index_install_i184.py`
 - `tests/test_replay_index_rebuild_i185.py`
 - `tests/test_replay_index_status_i197.py`

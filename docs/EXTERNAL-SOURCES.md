@@ -476,3 +476,27 @@ Corrected objects use the `TAKGATE-NWS-V41-POLY-*` UID generation. Installation 
 i168 makes full Gateway Data snapshots self-healing for clients that merge rather than replace source state. The API returns retained `deleted_uids` tombstones for UIDs that are not currently active on a full response, while incremental responses return only deletions newer than `since_revision` that were not superseded by a later upsert. Installation sanitizes the preserved snapshot before restart so invalid geometry is converted into durable tombstones immediately.
 
 NWS polygons use the `TAKGATE-NWS-V40-POLY-*` generation. The external-source worker automatically discovers and deletes V39 NWS objects from the active UID registry and persisted snapshot, including the two confirmed malformed V39 objects that caused TAK Map/Leaflet `Invalid LatLng` render-loop failures. Cleanup results appear in the NWS source status fields.
+
+
+## AIS dual-source WebSocket collection (i214)
+
+The AIS Vessels source accepts AISstream.io and Open Waters AIScast simultaneously. The
+Gateway merges valid positions by 9-digit MMSI, retains vessel static data between
+connections, and publishes one CoT marker per MMSI. Position freshness uses the source
+message timestamp when available; old snapshots cannot move vessels backwards.
+
+`EXTSRC_AIS_VESSELS_CONNECTION_MODE=timed` preserves the i213 WebSocket session
+window (default 45 seconds) and update interval (default 5 minutes). Set it to
+`continuous` to keep both WebSocket connections up and reconnect after failures.
+The UI selector is under **External Sources > AIS Vessels > Connection**.
+Open Waters `wss://ais.openwaters.io/v1/stream` supports anonymous subscriptions
+subject to geographic coverage limits; an optional personal token is configured as
+`EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN`. The AISstream API key remains separate.
+Existing saved configuration values are not changed by the installer; an existing
+Max Vessels setting of 100 is retained until changed in the UI. For better coverage,
+increase the limit based on available CPU/network capacity. Both feeds may carry the
+same upstream signals; coverage is not guaranteed.
+
+Per-provider status and latest message timestamps appear in the AIS connection
+status diagnostics. Cache is persisted in the Gateway state directory. Positions expire
+using the configured vessel stale age, not the end of a collection window.

@@ -82,11 +82,11 @@ def test_cycle_timing_header_states() -> None:
 
 
 def test_release_markers() -> None:
-    assert (ROOT / "ITERATION").read_text().strip() == "i211"
+    assert (ROOT / "ITERATION").read_text().strip() == "i215"
     setup = (APP / "tak_gateway_setup_web.py").read_text()
     external = (APP / "tak_external_sources.py").read_text()
-    assert 'server_version = "tak-gateway-setup/20.0-i211"' in setup
-    assert "External Sources i211 coordinator starting" in external
+    assert 'server_version = "tak-gateway-setup/20.0-i215"' in setup
+    assert "External Sources i215 coordinator starting" in external
     assert "source-cycle-timing" in setup
     assert "total_cycle_duration_seconds" in external
 

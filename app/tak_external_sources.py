@@ -27,6 +27,7 @@ import fcntl
 import ssl
 import struct
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,6 +91,7 @@ from tak_gateway_nws_raster_fabric import (
     build_shared_gaussian_fabric,
 )
 
+from tak_gateway_ais_fusion import (AisFusionState, SimpleAisWebSocket, POSITION_TYPES, STATIC_TYPES, event_epoch, valid_mmsi)
 from tak_gateway_priority_chain import source_uses_priority
 
 from tak_gateway_runtime_common import (
@@ -481,7 +483,10 @@ def ais_filter_label_text(value: Any) -> str:
 def ais_filter_options_text() -> str:
     return "all, none, merchant, cargo, oil/tanker/oiltanker, passenger, ferry, fishing, trawler, drifter, dredge, tug, towing, law/le/lawenforcement, leisure, hovercraft"
 AIS_VESSEL_SYMBOL_DEFAULT = "neutral-merchant-vessel"
-AISSTREAM_FILTER_MESSAGE_TYPES = ["PositionReport", "ShipStaticData", "StaticDataReport"]
+AISSTREAM_FILTER_MESSAGE_TYPES = ["PositionReport", "StandardClassBPositionReport", "ExtendedClassBPositionReport", "ShipStaticData", "StaticDataReport"]
+OPENWATERS_WS_HOST = "ais.openwaters.io"
+OPENWATERS_WS_PATH = "/v1/stream"
+OPENWATERS_WS_URL = "wss://ais.openwaters.io/v1/stream"
 # AIS vessels use neutral sea-surface MIL-STD role symbols. Merchant is the
 # default when AIS static/voyage data is missing or not more specific.
 # Do not add Spot Map usericon or color overrides here; ATAK should render
@@ -550,7 +555,7 @@ SOURCE_DEFS = [
         "name": "AIS Vessels",
         "prefix": "EXTSRC_AIS_VESSELS",
         "kind": "point",
-        "planned": "Live AISstream.io vessel point adapter using timed WebSocket collection windows around the EUD / Priority Chain center with optional watchlist priority.",
+        "planned": "Combined AISstream.io and Open Waters AIScast live WebSocket AIS fusion, MMSI deduplication, persistent vessel state and selectable Continuous/Timed modes.",
         "defaults": {
             "range_miles": "100",
             "update": ("0", "0", "5", "0"),
@@ -7621,8 +7626,9 @@ def aisstream_merge_vessel_static(vessel: Dict[str, Any], static: Dict[str, Any]
 def aisstream_extract_vessel(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     meta = message.get("MetaData") if isinstance(message.get("MetaData"), dict) else {}
     body = message.get("Message") if isinstance(message.get("Message"), dict) else {}
-    report = body.get("PositionReport") if isinstance(body.get("PositionReport"), dict) else {}
-    if not report and str(message.get("MessageType") or "") != "PositionReport":
+    msg_type = str(message.get("MessageType") or "")
+    report = body.get(msg_type) if isinstance(body.get(msg_type), dict) else {}
+    if msg_type not in POSITION_TYPES or not report:
         return None
     mmsi = first_text(meta, "MMSI", "Mmsi", "mmsi") or first_text(report, "UserID", "UserId", "MMSI", "mmsi")
     if not mmsi:
@@ -7640,10 +7646,11 @@ def aisstream_extract_vessel(message: Dict[str, Any]) -> Optional[Dict[str, Any]
     heading = aisstream_safe_int(aisstream_first_present(report, "TrueHeading", "Heading"))
     nav_status = report.get("NavigationalStatus")
     observed = first_text(meta, "time_utc", "Time_UTC", "Timestamp", "timestamp")
-    ship_name = safe_short_text(first_text(meta, "ShipName", "ship_name", "shipName", "Name"), 80)
+    ship_name = safe_short_text(first_text(report, "Name", "ShipName") or first_text(meta, "ShipName", "ship_name", "shipName", "Name"), 80)
     callsign = safe_short_text(first_text(meta, "CallSign", "Callsign", "call_sign", "callsign"), 32)
     imo = safe_short_text(first_text(meta, "IMO", "Imo", "imo"), 32)
     ship_type_code = aisstream_pick_ship_type_code(
+        aisstream_first_present(report, "Type", "ShipType", "VesselType"),
         aisstream_first_present(meta, "ShipType", "ship_type", "VesselType", "vessel_type", "Type", "AISShipType")
     )
     return {
@@ -7901,7 +7908,12 @@ def ais_vessel_remarks(vessel: Dict[str, Any], distance_miles: Optional[float], 
         lines.append(f"Observed: {vessel.get('observed')}")
     if distance_miles is not None:
         lines.append(f"Distance: {distance_miles:.1f} mi")
-    lines.append("Source: AISstream.io")
+    provider = str(vessel.get("_position_provider") or "aisstream")
+    label = "Open Waters AIScast" if provider == "openwaters" else "AISstream.io"
+    lines.append(f"Source: {label}")
+    seen = vessel.get("_provider_seen") or {}
+    if isinstance(seen, dict) and len(seen) > 1:
+        lines.append("AIS Providers: " + ", ".join(sorted(seen.keys())))
     return "\n".join([line for line in lines if line])
 
 
@@ -7942,7 +7954,7 @@ def ais_vessel_to_cot(vessel: Dict[str, Any], stale_seconds: int, distance_miles
     return cot
 
 
-def process_ais_vessels(cfg: Dict[str, str]) -> Dict[str, Any]:
+def process_ais_vessels(cfg: Dict[str, str], preloaded_vessels: Optional[Dict[str, Dict[str, Any]]] = None, provider_stats: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     prefix = "EXTSRC_AIS_VESSELS"
     center_lat, center_lon, center_source = resolve_adsb_center(source_id="ais")
     requested_range = float_value(cfg.get(f"{prefix}_RANGE_MILES", "100"), 100.0, 0.0)
@@ -7953,7 +7965,7 @@ def process_ais_vessels(cfg: Dict[str, str]) -> Dict[str, Any]:
     stale_seconds = int((stale_hours * 60.0 + stale_minutes) * 60.0) or 600
     collection_window = min(int_value(cfg.get(f"{prefix}_COLLECTION_WINDOW_SECONDS", "45"), 45, 5), 300)
     min_speed_kn = float_value(cfg.get(f"{prefix}_MIN_SPEED_KN", "0"), 0.0, 0.0)
-    max_features = int_value(cfg.get(f"{prefix}_MAX_FEATURES", "100"), 100, 1)
+    max_features = int_value(cfg.get(f"{prefix}_MAX_FEATURES", "1000"), 1000, 1)
     api_key = str(cfg.get(f"{prefix}_API_KEY", "")).strip()
     watchlist_entries = read_ais_watchlist()
     watchlist = set(watchlist_entries)
@@ -7962,7 +7974,8 @@ def process_ais_vessels(cfg: Dict[str, str]) -> Dict[str, Any]:
     cache_status = ais_cache_status(stale_seconds)
     result: Dict[str, Any] = {
         "id": "ais_vessels", "name": "AIS Vessels", "adapter_live": True,
-        "api_url": AISSTREAM_WS_URL, "state": "fetching", "message": "Fetching AIS vessels.",
+        "api_url": AISSTREAM_WS_URL, "openwaters_url": OPENWATERS_WS_URL, "connection_mode": str(cfg.get(f"{prefix}_CONNECTION_MODE", "timed")),
+        "providers": provider_stats or {}, "state": "fetching", "message": "Fetching AIS vessels.",
         "last_fetch": now_iso(), "last_attempt": now_iso(), "last_error": "",
         "last_success": str(prior_connection.get("last_successful_connection") or ""),
         "last_successful_connection": str(prior_connection.get("last_successful_connection") or ""),
@@ -7986,46 +7999,57 @@ def process_ais_vessels(cfg: Dict[str, str]) -> Dict[str, Any]:
         "cached_vessels_retained": bool(cache_status.get("retained")),
         "cached_vessels_retained_until": str(cache_status.get("retained_until") or ""),
     }
-    if not api_key:
-        result.update({"state": "missing-api-key", "message": "AIS Vessels API key is not configured; vessels were not fetched.", "skipped_missing_api_key": 1})
+    if not api_key and preloaded_vessels is None:
+        result.update({"state": "missing-api-key", "message": "AISstream API key is not configured; vessels were not fetched.", "skipped_missing_api_key": 1})
         return result
     if center_lat is None or center_lon is None or range_miles <= 0:
         result.update({"state": "no-center", "message": "No EUD priority-chain or fallback center is available yet; AIS vessels were not fetched."})
         return result
     bbox = aisstream_bbox_for_range(center_lat, center_lon, range_miles)
     result["aisstream_bounding_boxes"] = bbox
-    try:
-        vessels, stats = fetch_aisstream_vessels(api_key, bbox, collection_window, max_messages=max(1000, max_features * 50))
-    except Exception as exc:
-        failure = ais_record_connection_failure(exc, stale_seconds)
-        result.update({
-            "state": "error",
-            "message": str(failure.get("diagnostic_message") or "AISStream connection failed"),
-            "diagnostic_message": str(failure.get("diagnostic_message") or ""),
-            "last_error": str(failure.get("last_error") or str(exc)),
-            "last_error_class": str(failure.get("last_error_class") or "connection-error"),
-            "last_attempt": str(failure.get("last_attempt") or result["last_attempt"]),
-            "last_success": str(failure.get("last_successful_connection") or ""),
-            "last_successful_connection": str(failure.get("last_successful_connection") or ""),
-            "next_retry_at": str(failure.get("next_retry_at") or ""),
-            "retry_delay_seconds": int(failure.get("retry_delay_seconds") or AIS_RETRY_BASE_SECONDS),
-            "next_update_seconds": int(failure.get("retry_delay_seconds") or AIS_RETRY_BASE_SECONDS),
-            "retry_backoff_attempt": int(failure.get("consecutive_failures") or 1),
-            "cached_vessels_count": int(failure.get("cached_count") or 0),
-            "cached_vessels_retained": bool(failure.get("cached_retained")),
-            "cached_vessels_retained_until": str(failure.get("cached_retained_until") or ""),
-        })
-        return result
+    if preloaded_vessels is not None:
+        vessels = preloaded_vessels
+        result["providers"] = provider_stats or {}
+        connected = [name for name, entry in (provider_stats or {}).items() if entry.get("connected")]
+        if not connected and not vessels:
+            result["diagnostic_message"] = "No AIS providers connected; awaiting valid vessel positions"
+        result["cached_vessels_count"] = len(vessels)
+        result["cached_vessels_retained"] = bool(vessels)
+        result["active_providers"] = connected
+        result["last_successful_connection"] = max((str(item.get("last_connected") or "") for item in (provider_stats or {}).values()), default="")
+    else:
+        try:
+            vessels, stats = fetch_aisstream_vessels(api_key, bbox, collection_window, max_messages=max(1000, max_features * 50))
+        except Exception as exc:
+            failure = ais_record_connection_failure(exc, stale_seconds)
+            result.update({
+                "state": "error",
+                "message": str(failure.get("diagnostic_message") or "AISStream connection failed"),
+                "diagnostic_message": str(failure.get("diagnostic_message") or ""),
+                "last_error": str(failure.get("last_error") or str(exc)),
+                "last_error_class": str(failure.get("last_error_class") or "connection-error"),
+                "last_attempt": str(failure.get("last_attempt") or result["last_attempt"]),
+                "last_success": str(failure.get("last_successful_connection") or ""),
+                "last_successful_connection": str(failure.get("last_successful_connection") or ""),
+                "next_retry_at": str(failure.get("next_retry_at") or ""),
+                "retry_delay_seconds": int(failure.get("retry_delay_seconds") or AIS_RETRY_BASE_SECONDS),
+                "next_update_seconds": int(failure.get("retry_delay_seconds") or AIS_RETRY_BASE_SECONDS),
+                "retry_backoff_attempt": int(failure.get("consecutive_failures") or 1),
+                "cached_vessels_count": int(failure.get("cached_count") or 0),
+                "cached_vessels_retained": bool(failure.get("cached_retained")),
+                "cached_vessels_retained_until": str(failure.get("cached_retained_until") or ""),
+            })
+            return result
 
-    connection = ais_record_connection_success(vessels, stale_seconds)
-    result.update(stats)
-    result.update({
-        "last_attempt": str(connection.get("last_attempt") or result["last_attempt"]),
-        "last_successful_connection": str(connection.get("last_successful_connection") or ""),
-        "retry_backoff_attempt": 0, "next_retry_at": "", "diagnostic_message": "AISStream connected successfully",
-        "cached_vessels_count": len(vessels), "cached_vessels_retained": bool(vessels),
-        "cached_vessels_retained_until": str(ais_cache_status(stale_seconds).get("retained_until") or ""),
-    })
+        connection = ais_record_connection_success(vessels, stale_seconds)
+        result.update(stats)
+        result.update({
+            "last_attempt": str(connection.get("last_attempt") or result["last_attempt"]),
+            "last_successful_connection": str(connection.get("last_successful_connection") or ""),
+            "retry_backoff_attempt": 0, "next_retry_at": "", "diagnostic_message": "AISStream connected successfully",
+            "cached_vessels_count": len(vessels), "cached_vessels_retained": bool(vessels),
+            "cached_vessels_retained_until": str(ais_cache_status(stale_seconds).get("retained_until") or ""),
+        })
     result["vessels_received"] = len(vessels)
     candidates: List[Tuple[int, float, Dict[str, Any]]] = []
     for vessel in vessels.values():
@@ -8069,6 +8093,8 @@ def process_ais_vessels(cfg: Dict[str, str]) -> Dict[str, Any]:
     write_ais_live_state(live_state_items, ais_filter)
     update_external_uid_registry("ais_vessels", current_records, cfg, result)
     result["features_published"] = published; result["vessels_published"] = published; result["send_errors"] = len(send_errors)
+    if provider_stats and not any(v.get("connected") for v in provider_stats.values()):
+        result["diagnostic_message"] = "AIS providers reconnecting; only unexpired cached positions are published"
     if send_errors:
         result["last_error"] = "; ".join(send_errors[:3]); result["state"] = "error" if published == 0 and candidates else "degraded"
         result["message"] = f"AIS Vessels fetched {len(vessels)} vessel(s); {published} point(s) published, {len(send_errors)} send errors."
@@ -9783,6 +9809,35 @@ def nhc_build_arrival_swath_fallback(
     bands: List[Dict[str, Any]] = []
     contours: List[Dict[str, Any]] = []
 
+    # The accumulated arrival swath starts with the current (0-hour) circular
+    # footprint. Earlier releases used this as a subtraction mask only, leaving
+    # an unfilled hole around the current storm position. Publish it explicitly
+    # as the first band, without altering the downstream forecast geometry.
+    current = nodes[0]
+    current_xy = circle_polygon(current["x"], current["y"], current["radius"])
+    if SHAPELY_AVAILABLE and ShapelyPolygon is not None and isinstance(current_xy, ShapelyPolygon):
+        current_ring_xy = list(current_xy.exterior.coords)
+    else:
+        current_ring_xy = list(current_xy)
+    current_ring = [
+        nhc_latlon_from_xy(center_lat, center_lon, float(x), float(y))
+        for x, y in current_ring_xy
+    ]
+    if current_ring and current_ring[0] != current_ring[-1]:
+        current_ring.append(current_ring[0])
+    if len(current_ring) >= 4:
+        bands.append({
+            "kind": "polygon", "points": current_ring,
+            "properties": {
+                "name": "Current (0h)", "forecastHour": 0,
+                "derivedFrom": "official-track-and-34kt-radii-rounded-buffers",
+                "currentStormFootprint": True,
+            },
+            "style": {"poly_rgb": palette[0], "line_rgb": palette[0], "line_width": 2.0},
+            "source_url": "derived:official-nhc-track-and-radii-rounded-buffers",
+            "product_hint": "arrival_time",
+        })
+
     def local_rings_from_geometry(geom: Any) -> List[List[Tuple[float, float]]]:
         """Extract local tangent-plane (x, y) rings without lat/lon swapping."""
         rings: List[List[Tuple[float, float]]] = []
@@ -10903,11 +10958,187 @@ def _run_source_adapter(source_id: str, cfg: Dict[str, str]) -> Dict[str, Any]:
     raise ValueError(f"unsupported external source worker: {source_id}")
 
 
+def _ais_provider_subscription(provider: str, cfg: Dict[str, str], bbox: List[List[List[float]]]) -> Dict[str, Any]:
+    if provider == "aisstream":
+        return {"APIKey": str(cfg.get("EXTSRC_AIS_VESSELS_API_KEY") or ""),
+                "BoundingBoxes": bbox, "FilterMessageTypes": AISSTREAM_FILTER_MESSAGE_TYPES}
+    # Open Waters v1 expects [south,west,north,east] and supports snapshot replay.
+    return {"type": "subscribe", "bbox": [[float(pair[0][0]), float(pair[0][1]), float(pair[1][0]), float(pair[1][1])] for pair in bbox],
+            "snapshot": True}
+
+
+def _ais_inbound(provider: str, message: Dict[str, Any], fusion: AisFusionState) -> None:
+    if provider == "openwaters":
+        if message.get("type") == "error":
+            raise RuntimeError("Open Waters subscription rejected: " + safe_short_text(message.get("error"), 160))
+        if message.get("type") != "event":
+            return
+        msg_type = str(message.get("msg_type") or "")
+        mmsi = valid_mmsi(message.get("mmsi"))
+        if not mmsi:
+            return
+        raw = message.get("message") if isinstance(message.get("message"), dict) else {}
+        # Static messages can include cached lat/lon; never treat them as a new fix.
+        raw = dict(raw)
+        if msg_type in POSITION_TYPES:
+            raw.setdefault("Latitude", message.get("lat"))
+            raw.setdefault("Longitude", message.get("lon"))
+        envelope = {"MessageType": msg_type, "Message": {msg_type: raw},
+                    "MetaData": {"MMSI": mmsi, "time_utc": message.get("time")}}
+        upstream = str(message.get("source") or "")
+        when = event_epoch(message.get("time"), time.time())
+    else:
+        envelope = message
+        meta = message.get("MetaData") if isinstance(message.get("MetaData"), dict) else {}
+        msg_type = str(message.get("MessageType") or "")
+        when = event_epoch(first_text(meta, "time_utc", "Time_UTC", "Timestamp", "timestamp"), time.time())
+        upstream = "aisstream"
+    static = aisstream_extract_static_data(envelope)
+    vessel = aisstream_extract_vessel(envelope)
+    if static or vessel:
+        fusion.absorb(provider, vessel, static, when, msg_type, upstream=upstream)
+
+
+def _ais_single_provider_worker(provider: str, fusion: AisFusionState, cfg: Dict[str, str], bbox: List[List[List[float]]],
+                                stop: threading.Event, mode: str) -> None:
+    failures = 0
+    window = min(3600, max(5, int_value(cfg.get("EXTSRC_AIS_VESSELS_COLLECTION_WINDOW_SECONDS", "45"), 45, 5)))
+    delay_interval = max(30, duration_seconds(cfg, "EXTSRC_AIS_VESSELS", "UPDATE", ("0", "0", "5", "0")) or 300)
+    while not stop.is_set():
+        if provider == "aisstream" and not str(cfg.get("EXTSRC_AIS_VESSELS_API_KEY") or "").strip():
+            fusion.source_state(provider, connected=False, state="missing-api-key", last_error="AISstream API key is not configured")
+            stop.wait(10)
+            continue
+        host, path = (AISSTREAM_HOST, AISSTREAM_PATH) if provider == "aisstream" else (OPENWATERS_WS_HOST, OPENWATERS_WS_PATH)
+        headers = {}
+        if provider == "openwaters" and str(cfg.get("EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN") or "").strip():
+            headers["Authorization"] = "Bearer " + str(cfg["EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN"]).strip()
+        ws = None
+        try:
+            fusion.source_state(provider, state="connecting", connected=False, last_error="", next_retry_at="")
+            ws = SimpleAisWebSocket(host, path, headers=headers)
+            ws.send_json(_ais_provider_subscription(provider, cfg, bbox))
+            failures = 0
+            started = time.monotonic()
+            fusion.source_state(provider, connected=True, state="connected", last_connected=now_iso(), last_error="")
+            last_ping = time.monotonic()
+            while not stop.is_set():
+                if mode == "timed" and time.monotonic()-started >= window:
+                    break
+                try:
+                    decoded = ws.receive_json()
+                except socket.timeout:
+                    if time.monotonic()-last_ping > 25:
+                        ws.send(9, os.urandom(4))
+                        last_ping = time.monotonic()
+                    continue
+                if isinstance(decoded, dict):
+                    _ais_inbound(provider, decoded, fusion)
+            if mode == "timed":
+                fusion.source_state(provider, connected=False, state="scheduled-idle", last_error="")
+            else:
+                fusion.source_state(provider, connected=False, state="stopped", last_error="")
+        except Exception as exc:
+            failures += 1
+            # Secrets are never included in diagnostic errors or status files.
+            message = safe_short_text(str(exc), 150)
+            token = str(cfg.get("EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN") or "")
+            key = str(cfg.get("EXTSRC_AIS_VESSELS_API_KEY") or "")
+            for secret in (token, key):
+                if secret: message = message.replace(secret, "[redacted]")
+            fusion.source_state(provider, connected=False, state="reconnecting", last_error=message)
+        finally:
+            if ws is not None: ws.close()
+        if stop.is_set(): return
+        wait_time = delay_interval if mode == "timed" and failures == 0 else min(300, 5*(2**min(failures, 6)))
+        wait_time = max(3, wait_time * random.uniform(0.9, 1.1))
+        next_at = dt.datetime.fromtimestamp(time.time()+wait_time, dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        fusion.source_state(provider, next_retry_at=next_at)
+        stop.wait(wait_time)
+
+
+def run_ais_fusion_worker(cfg: Dict[str, str]) -> int:
+    """Persistent source worker; coordinator monitors a heartbeat and never 180s-kills it."""
+    global _WORKER_MODE, _WORKER_SOURCE_ID, _CYCLE_PUBLICATION_SECONDS, _CYCLE_FETCH_SECONDS
+    _WORKER_MODE = True
+    _WORKER_SOURCE_ID = "ais_vessels"
+    _CYCLE_PUBLICATION_SECONDS = 0.0
+    _CYCLE_FETCH_SECONDS = 0.0
+    mode = str(cfg.get("EXTSRC_AIS_VESSELS_CONNECTION_MODE", "timed")).strip().lower()
+    mode = mode if mode in ("continuous", "timed") else "timed"
+    center_lat, center_lon, _ = resolve_adsb_center(source_id="ais")
+    range_miles = min(AIS_RANGE_CAP_MILES, float_value(cfg.get("EXTSRC_AIS_VESSELS_RANGE_MILES", "100"), 100.0, 0.0))
+    # Start workers only if a valid center exists; retry after config changes.
+    cache = read_json(AIS_VESSEL_CACHE_STATE, {})
+    fusion = AisFusionState(cache)
+    stop = threading.Event()
+    cfg_signature = (cfg.get("EXTSRC_AIS_VESSELS_API_KEY"), cfg.get("EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN"),
+                     cfg.get("EXTSRC_AIS_VESSELS_RANGE_MILES"), mode,
+                     cfg.get("EXTSRC_AIS_VESSELS_COLLECTION_WINDOW_SECONDS"),
+                     cfg.get("EXTSRC_AIS_VESSELS_UPDATE_HOURS"), cfg.get("EXTSRC_AIS_VESSELS_UPDATE_MINUTES"))
+    workers = []
+    if center_lat is not None and center_lon is not None and range_miles > 0:
+        bbox = aisstream_bbox_for_range(center_lat, center_lon, range_miles)
+        for provider in ("aisstream", "openwaters"):
+            thread = threading.Thread(target=_ais_single_provider_worker, args=(provider, fusion, cfg, bbox, stop, mode),
+                                      daemon=True, name="ais-" + provider)
+            thread.start(); workers.append(thread)
+    else:
+        for provider in ("aisstream", "openwaters"):
+            fusion.source_state(provider, state="waiting-for-center")
+    started = time.monotonic()
+    try:
+        while True:
+            live_cfg = parse_env(EXTERNAL_ENV)
+            current_mode = str(live_cfg.get("EXTSRC_AIS_VESSELS_CONNECTION_MODE", "timed")).strip().lower()
+            live_signature = (live_cfg.get("EXTSRC_AIS_VESSELS_API_KEY"), live_cfg.get("EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN"),
+                              live_cfg.get("EXTSRC_AIS_VESSELS_RANGE_MILES"), current_mode,
+                              live_cfg.get("EXTSRC_AIS_VESSELS_COLLECTION_WINDOW_SECONDS"),
+                              live_cfg.get("EXTSRC_AIS_VESSELS_UPDATE_HOURS"), live_cfg.get("EXTSRC_AIS_VESSELS_UPDATE_MINUTES"))
+            if not bool_env(live_cfg.get("EXTERNAL_SOURCES_ENABLE", "false")) or not bool_env(live_cfg.get("EXTSRC_AIS_VESSELS_ENABLE", "false")):
+                return 0
+            new_lat, new_lon, _ = resolve_adsb_center(source_id="ais")
+            if live_signature != cfg_signature or (new_lat, new_lon) != (center_lat, center_lon):
+                # Coordinator restarts the worker with the revised settings or center.
+                return 0
+            if any(not thread.is_alive() for thread in workers):
+                raise RuntimeError("One AIS provider worker unexpectedly stopped")
+            # Stale setting is minutes, not a 4-field source update schedule.
+            ttl = max(60, int(60 * (float_value(live_cfg.get("EXTSRC_AIS_VESSELS_STALE_HOURS", "0"), 0, 0) * 60 + float_value(live_cfg.get("EXTSRC_AIS_VESSELS_STALE_MINUTES", "10"), 10, 0))))
+            current_vessels, providers = fusion.view(ttl)
+            t0 = time.monotonic()
+            result = process_ais_vessels(live_cfg, preloaded_vessels=current_vessels, provider_stats=providers)
+            result.update({"worker_pid": os.getpid(), "connection_mode": mode,
+                           "cycle_started_at": now_iso(), "fetch_reason": "streaming-refresh",
+                           "fetch_completed_at": now_iso(), "cycle_completed_at": now_iso(),
+                           "total_cycle_duration_seconds": round(time.monotonic()-t0, 3),
+                           "worker_isolated": True, "next_update_seconds": 15})
+            try:
+                commit_worker_gateway_data(live_cfg)
+            except Exception as exc:
+                result["last_error"] = "Gateway Data commit: " + safe_short_text(exc, 120)
+                result["state"] = "degraded"
+                log("AIS Gateway Data commit error: " + safe_short_text(exc, 120))
+            try:
+                atomic_write_json(AIS_VESSEL_CACHE_STATE, fusion.disk_snapshot())
+                atomic_write_json(AIS_CONNECTION_STATE, {"mode": mode, "providers": providers, "updated_at": now_iso()})
+            except Exception as exc:
+                log("AIS cache write error: " + safe_short_text(exc, 120))
+            _finalize_source_worker_status("ais_vessels", result)
+            # preserve service responsiveness and avoid busy loops
+            time.sleep(15)
+    finally:
+        stop.set()
+        for thread in workers: thread.join(timeout=4)
+
+
 def run_source_worker(source_id: str) -> int:
     global _WORKER_MODE, _WORKER_SOURCE_ID, _CYCLE_FETCH_SECONDS, _CYCLE_PUBLICATION_SECONDS
     if source_id not in SOURCE_WORKER_SPECS:
         log(f"Unknown source worker requested: {source_id}")
         return 2
+    if source_id == "ais_vessels":
+        return run_ais_fusion_worker(parse_env(EXTERNAL_ENV))
     _WORKER_MODE = True
     _WORKER_SOURCE_ID = source_id
     _CYCLE_FETCH_SECONDS = 0.0
@@ -10983,7 +11214,7 @@ def run_external_coordinator() -> int:
     worker_started: Dict[str, float] = {}
     next_due: Dict[str, float] = {}
     launch_count: Dict[str, int] = {}
-    log("External Sources i211 coordinator starting with isolated no-overlap workers for every live source.")
+    log("External Sources i215 coordinator starting with isolated no-overlap workers for every live source.")
     while True:
         loop_started = time.monotonic()
         try:
@@ -10997,7 +11228,15 @@ def run_external_coordinator() -> int:
                 return_code = process.poll()
                 elapsed = max(0.0, time.monotonic() - worker_started.get(source_id, time.monotonic()))
                 deadline = source_worker_deadline(source_id)
-                timed_out = return_code is None and elapsed > deadline
+                # AIS worker streams indefinitely; health is proven by regular
+                # status refreshes, not an elapsed worker runtime limit.
+                if source_id == "ais_vessels":
+                    payload_ais = read_json(source_worker_status_path(source_id), {})
+                    heartbeat = parse_iso_time(str(payload_ais.get("refresh_updated_at") or "")) if isinstance(payload_ais, dict) else None
+                    heartbeat_age = (dt.datetime.now(dt.timezone.utc)-heartbeat).total_seconds() if heartbeat else elapsed
+                    timed_out = return_code is None and heartbeat_age > 120
+                else:
+                    timed_out = return_code is None and elapsed > deadline
                 if timed_out:
                     process.terminate()
                     try:
@@ -11044,7 +11283,7 @@ def run_external_coordinator() -> int:
                     atomic_write_json(source_worker_status_path(source_id), payload)
                 runtime = _source_worker_runtime(payload)
                 retry_delay = int(runtime.get("retry_delay_seconds") or source_worker_interval(cfg, source_id))
-                next_due[source_id] = time.time() + max(int(SOURCE_WORKER_SPECS[source_id]["minimum"]), retry_delay)
+                next_due[source_id] = time.time() + (5 if source_id == "ais_vessels" else max(int(SOURCE_WORKER_SPECS[source_id]["minimum"]), retry_delay))
                 payload = read_json(source_worker_status_path(source_id), {})
                 if isinstance(payload, dict):
                     payload["next_due_at_epoch"] = next_due[source_id]

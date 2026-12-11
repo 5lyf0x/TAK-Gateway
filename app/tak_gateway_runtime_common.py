@@ -771,7 +771,7 @@ def aircraft_to_cot(ac: Dict[str, Any], stale_seconds: int = 70) -> Optional[str
         f'{emergency_overlay_cot(emergency)}'
         f'<track speed="{speed_mps:.2f}" course="{track:.1f}"/>'
         f'<remarks>{xml_text(remarks)}</remarks>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i211"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" version="i215"/>'
         f'<takgateway_adsb '
         f'hex="{xml_attr(hexid)}" '
         f'flight="{xml_attr(flight)}" '

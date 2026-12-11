@@ -73,6 +73,7 @@ from tak_gateway_replay import (
     replay_api_periods, replay_controller_recordings, invalidate_controller_recordings_cache, replay_api_manifest, replay_api_chunk_bytes, replay_api_events, replay_api_search, replay_api_state,
     ensure_replay_period_index, replay_period_index_status, replay_maintenance_status, start_replay_period_index_rebuild,
     default_recording_name, normalize_recording_name, set_recording_enabled, recording_session_status, update_active_recording_name, rename_replay_period, merge_replay_periods,
+    replay_daily_periods, rename_replay_daily_period, delete_replay_daily_periods,
 )
 
 from tak_gateway_auth import (
@@ -118,6 +119,8 @@ from tak_gateway_source_extensions import (
     set_enabled as source_extension_set_enabled,
 )
 from source_extension_builder_card import source_extension_builder_card_html
+from tak_gateway_backup import BackupError, create as gateway_backup_create, verify as gateway_backup_verify, restore_files as gateway_backup_restore_files
+from tak_gateway_backup import DEFAULT_STORE as GATEWAY_BACKUP_DIR, ensure_compatible as gateway_backup_ensure_compatible
 
 
 ETC_DIR = Path("/etc/tak-gateway")
@@ -172,6 +175,13 @@ def record_login_result(client_ip: str, ok: bool) -> None:
             LOGIN_FAILURES.setdefault(client_ip, []).append(time.time())
 
 REPLAY_WORKER_LOCK = threading.RLock()
+GATEWAY_BACKUP_LOCK = threading.Lock()
+GATEWAY_WEB_RESTORE_MAX_UPLOAD = 64 * 1024 * 1024
+GATEWAY_BACKUP_WORKER_SERVICES = (
+    "tak-direct-feed.service", "tak-input-gateway.service", "tak-replay-recorder.service",
+    "tak-fallback-manager.service", "tak-external-sources.service",
+    "tak-source-extensions.service", "tak-gateway-meshtastic-geochat.service",
+)
 
 # Certificate-free receiving is restricted to private, on-link or overlay-VPN
 # networks. Do not use ipaddress.is_private: it includes non-routable ranges
@@ -656,6 +666,7 @@ def write_replay_ui_notice(message: str, level: str = "info") -> None:
 
 def replay_status_for_ui() -> dict:
     status = replay_status_summary()
+    status["periods"] = replay_daily_periods(periods=status.get("periods"))
     playback = status.get("playback_state") if isinstance(status.get("playback_state"), dict) else {}
     active = bool(status.get("playback_active") or playback.get("active"))
     if active:
@@ -1215,7 +1226,7 @@ hr { border:0; border-top:1px solid #27363d; margin:16px 0; }
 .replay-period-toolbar label { margin:0; }
 .replay-select-all-button { height:29px; padding:0 11px; border:1px solid #53666f; border-radius:6px; background:#1a252b; color:#dce8ed; font-size:11px; font-weight:800; cursor:pointer; }
 .replay-select-all-button:hover { background:#24343b; }
-.replay-period-viewport { height:152px; min-height:152px; max-height:152px; overflow:auto; scrollbar-width:none; -ms-overflow-style:none; }
+.replay-period-viewport { height:456px; min-height:456px; max-height:456px; overflow:auto; scrollbar-width:none; -ms-overflow-style:none; }
 .replay-period-viewport::-webkit-scrollbar { display:none; width:0; height:0; }
 .replay-period-list { display:grid; gap:7px; }
 .replay-period-row { display:grid; grid-template-columns:16px minmax(0,1fr) auto; gap:7px; align-items:center; padding:7px 8px; border:1px solid #27363d; background:#0b1114; border-radius:9px; color:#d8e2e6; min-height:46px; }
@@ -1423,7 +1434,7 @@ hr { border:0; border-top:1px solid #27363d; margin:16px 0; }
 .release-footer { display:flex; align-items:center; justify-content:center; gap:10px; width:100%; margin:24px 0 4px; padding:15px 10px 4px; border-top:1px solid rgba(255,255,255,.07); color:#798990; font-size:11px; font-weight:850; letter-spacing:.08em; text-align:center; text-transform:uppercase; }
 .release-footer .release-divider { color:#46545b; font-size:9px; }
 @media (max-width:860px) { .replay-layout { grid-template-columns:1fr; } .replay-footer-actions { justify-content:flex-start; } .start-area { justify-content:flex-start; } .replay-header-badges { justify-content:flex-start; } }
-@media (max-width:560px) { .replay-transport-actions { grid-template-columns:1fr; } .start-area { grid-template-columns:1fr; width:100%; } .replay-source-select { grid-template-columns:repeat(2, minmax(0, 1fr)); } .replay-period-row { grid-template-columns:15px minmax(0,1fr) auto; } .replay-period-meta { display:none; } .replay-split-layout, .replay-time-row { grid-template-columns:1fr; } .replay-custom-footer, .replay-delete-dialog-footer { align-items:flex-start; flex-direction:column; } }
+@media (max-width:560px) { .replay-period-viewport { height:min(456px, 55vh); min-height:190px; max-height:456px; } .replay-transport-actions { grid-template-columns:1fr; } .start-area { grid-template-columns:1fr; width:100%; } .replay-source-select { grid-template-columns:repeat(2, minmax(0, 1fr)); } .replay-period-row { grid-template-columns:15px minmax(0,1fr) auto; } .replay-period-meta { display:none; } .replay-split-layout, .replay-time-row { grid-template-columns:1fr; } .replay-custom-footer, .replay-delete-dialog-footer { align-items:flex-start; flex-direction:column; } }
 
 .auth-setup-card { border:1px solid #4a3322; background:linear-gradient(180deg,#151719 0%,#101417 100%); border-left:4px solid #ff9d5c; border-radius:12px; padding:13px 14px; margin:12px 0 14px; box-shadow:0 8px 24px rgba(0,0,0,.22), inset 0 1px 0 rgba(255,255,255,.045); }
 .auth-setup-card h2 { margin:0 0 7px; color:#fff2e8; font-size:17px; }
@@ -1862,7 +1873,7 @@ def replay_gap_row_html(newer: dict, older: dict) -> str:
 def replay_mode_card_html(token: str) -> str:
     replay = replay_merged_env()
     replay_saved = replay_parse_env()
-    status = replay_status_summary()
+    status = replay_status_for_ui()
     direct = parse_env(DIRECT_ENV)
     adsb = parse_env(ADSB_ENV)
     external = parse_env(EXTERNAL_ENV)
@@ -1881,6 +1892,8 @@ def replay_mode_card_html(token: str) -> str:
         for idx, item in enumerate(display_periods):
             start = str(item.get("start", ""))
             end = str(item.get("end", ""))
+            display_start = str(item.get("display_start") or start)
+            display_end = str(item.get("display_end") or end)
             size_display = str(item.get("size_display", ""))
             duration_display = str(item.get("duration_display", ""))
             chunks = item.get("chunk_count", "")
@@ -1890,12 +1903,16 @@ def replay_mode_card_html(token: str) -> str:
             custom_end = end.replace(" ", "T")
             selected = " selected" if idx == 0 else ""
             duration_seconds = int(item.get("duration_seconds") or 0)
-            period_name = str(item.get("name") or start)
+            period_name = str(item.get("name") or display_start)
+            parent_start = str(item.get("parent_start_utc") or start_utc)
+            parent_end = str(item.get("parent_end_utc") or end_utc)
+            safe_to_delete = bool(item.get("daily_chunk_safe"))
+            delete_disabled_attr = "" if safe_to_delete else " disabled"
             period_rows.append(
-                f'<div class="replay-period-row{selected}" data-replay-period-row data-start-utc="{e(start_utc)}" data-end-utc="{e(end_utc)}" data-custom-start="{e(custom_start)}" data-custom-end="{e(custom_end)}" data-duration-seconds="{e(str(duration_seconds))}" data-period-label="{e(period_name)}" data-size-display="{e(size_display)}">'
+                f'<div class="replay-period-row{selected}" data-replay-period-row data-start-utc="{e(start_utc)}" data-end-utc="{e(end_utc)}" data-parent-start-utc="{e(parent_start)}" data-parent-end-utc="{e(parent_end)}" data-chunk-safe="{int(safe_to_delete)}" data-custom-start="{e(custom_start)}" data-custom-end="{e(custom_end)}" data-duration-seconds="{e(str(duration_seconds))}" data-period-label="{e(period_name)}" data-size-display="{e(size_display)}">'
                 f'<label class="replay-period-merge-check" title="Select recording"><input type="checkbox" class="replay-merge-select" aria-label="Select recording"></label>'
-                f'<div class="replay-period-main"><strong>{e(period_name)}</strong><span>{e(start)}–{e(end)} · {e(duration_display)}</span></div>'
-                f'<div class="replay-period-right"><div class="replay-period-meta">{e(size_display)}</div><div class="replay-period-actions"><button class="replay-period-rename" type="button" aria-label="Rename replay period" title="Rename">✎</button><button class="replay-period-delete-x" type="button" aria-label="Delete replay period" title="Delete">×</button></div></div>'
+                f'<div class="replay-period-main"><strong>{e(period_name)}</strong><span>{e(display_start)} - {e(display_end)} · {e(duration_display)}</span></div>'
+                f'<div class="replay-period-right"><div class="replay-period-meta">{e(size_display)}</div><div class="replay-period-actions"><button class="replay-period-rename" type="button" aria-label="Rename replay period" title="Rename">✎</button><button class="replay-period-delete-x" type="button" aria-label="Delete replay period" title="Delete"{delete_disabled_attr}>×</button></div></div>'
                 f'<div class="replay-period-rename-row"><input class="replay-period-rename-input" maxlength="100" value="{e(period_name)}" aria-label="Recording name"><button class="replay-period-rename-save" type="button">Save</button><button class="replay-period-rename-cancel" type="button">Cancel</button></div>'
                 f'</div>'
             )
@@ -1904,7 +1921,7 @@ def replay_mode_card_html(token: str) -> str:
                 if gap_row:
                     period_rows.append(gap_row)
         period_html = "\n".join(period_rows)
-        custom_range_text = f'{periods[0].get("start", "")}–{periods[-1].get("end", "")}'
+        custom_range_text = f'{periods[0].get("display_start", periods[0].get("start", ""))} - {periods[-1].get("display_end", periods[-1].get("end", ""))}'
     else:
         period_html = '<div class="replay-period-row" data-duration-seconds="0"><span></span><div class="replay-period-main"><strong>No replay data available yet</strong><span>Continuous recorded periods will appear here.</span></div><div class="replay-period-meta">0 B</div></div>'
         custom_range_text = "none"
@@ -2046,7 +2063,7 @@ def replay_mode_card_html(token: str) -> str:
   </div>
 
   <div class="replay-panel">
-    <div class="replay-panel-head"><div><h3>Playback</h3><p class="replay-panel-subtitle">Select a recorded period for playback or merge.</p></div></div>
+    <div class="replay-panel-head"><div><h3>Playback</h3><p class="replay-panel-subtitle">Select a 24-hour recording window for playback; select all days of two recordings to merge.</p></div></div>
     <div class="replay-period-toolbar"><label>Available replay data</label><button class="replay-select-all-button" type="button" id="replaySelectAll">Select All</button></div>
     <div class="replay-period-scroll-shell">
       <div class="replay-period-viewport" id="replayPeriodViewport"><div class="replay-period-list" id="replayPeriodList">{period_html}</div></div>
@@ -2134,7 +2151,7 @@ def replay_mode_card_html(token: str) -> str:
     <div class="replay-footer-actions"><div class="start-area"><button class="replay-btn green" type="button" data-replay-action="/replay-start" name="replay_range" value="selected">Start Playback</button><button class="replay-btn red" type="button" data-replay-action="/replay-stop">Stop Playback</button><button class="replay-btn red" type="button" data-replay-action="/replay-clear" data-replay-confirm="Clear all replay storage files? This cannot be undone.">Clear Replay Storage</button></div></div>
     <div class="replay-delete-modal" id="replayDeleteModal" role="dialog" aria-modal="true" aria-labelledby="replayDeleteTitle">
       <div class="replay-delete-dialog">
-        <div class="replay-delete-dialog-header"><div class="replay-delete-warning-icon">!</div><div class="replay-delete-dialog-title"><h3 id="replayDeleteTitle">Delete replay data?</h3><p>This removes the selected recorded period from Replay Mode storage.</p></div></div>
+        <div class="replay-delete-dialog-header"><div class="replay-delete-warning-icon">!</div><div class="replay-delete-dialog-title"><h3 id="replayDeleteTitle">Delete replay data?</h3><p>This permanently deletes only the selected day's recorded chunks.</p></div></div>
         <div class="replay-delete-dialog-body"><div class="replay-delete-summary"><strong id="replayDeletePeriodLabel">Replay period</strong><span id="replayDeleteSizeLabel">Replay data will be deleted.</span></div><p class="warning-copy">This action cannot be undone. Active playback should be stopped before deleting retained replay data.</p></div>
         <div class="replay-delete-dialog-footer"><div class="left-note">Replay storage cleanup</div><div class="replay-delete-actions"><button class="replay-btn" type="button" id="replayDeleteCancel">Cancel</button><button class="replay-btn red" type="button" data-replay-action="/replay-delete-period">Delete Period</button></div></div>
       </div>
@@ -2143,6 +2160,7 @@ def replay_mode_card_html(token: str) -> str:
     <input type="hidden" id="replaySelectedEnd" name="TAKGW_REPLAY_SELECTED_END">
     <input type="hidden" id="replayDeleteStart" name="TAKGW_REPLAY_DELETE_START">
     <input type="hidden" id="replayDeleteEnd" name="TAKGW_REPLAY_DELETE_END">
+    <input type="hidden" name="TAKGW_REPLAY_DELETE_VIEW" value="daily">
     <input type="hidden" id="replaySeekPercent" name="TAKGW_REPLAY_SEEK_PERCENT">
     <button type="button" id="replaySeekSubmit" data-replay-action="/replay-seek" style="display:none">Seek</button>
   </div>
@@ -2653,6 +2671,20 @@ def ais_diagnostics_html(status: dict) -> str:
     if cached_count:
         cached_text = f"{cached_count} retained until {retained_until}" if retained and retained_until else f"{cached_count} cached; stale expiry reached"
     retry_text = next_retry or ("Normal update interval" if state in ("publishing", "ok-no-vessels") else "Not scheduled")
+    provider_rows = []
+    providers = src.get("providers") if isinstance(src.get("providers"), dict) else {}
+    for key, label in (("aisstream", "AISstream.io"), ("openwaters", "Open Waters AIScast")):
+        info = providers.get(key) if isinstance(providers.get(key), dict) else {}
+        if not providers:
+            continue
+        provider_state = "Connected" if info.get("connected") else str(info.get("state") or "Waiting").replace("-", " ").title()
+        last_message = str(info.get("last_received") or "No reports yet")
+        count = int(info.get("positions") or 0)
+        provider_error = str(info.get("last_error") or "")
+        provider_rows.append(f'<div class="ais-diagnostic-row"><span>{e(label)}</span><strong>{e(provider_state)} · {count} reports</strong></div>'
+                             f'<div class="ais-diagnostic-row"><span>Last message</span><strong>{e(last_message)}</strong></div>' +
+                             (f'<div class="ais-diagnostic-row"><span>Provider warning</span><strong>{e(provider_error)}</strong></div>' if provider_error else ''))
+    provider_html = "".join(provider_rows)
     return f'''<div class="nhc-group ais-diagnostics">
 <div class="nhc-group-title">Connection Status</div>
 <div class="ais-diagnostic-message {e(message_class)}">{e(diagnostic)}</div>
@@ -2662,6 +2694,7 @@ def ais_diagnostics_html(status: dict) -> str:
 <div class="ais-diagnostic-row"><span>Next retry</span><strong>{e(retry_text)}</strong></div>
 <div class="ais-diagnostic-row"><span>Backoff attempt</span><strong>{e(str(attempt))}</strong></div>
 <div class="ais-diagnostic-row"><span>Cached vessels</span><strong>{e(cached_text)}</strong></div>
+{provider_html}
 </div>
 </div>'''
 
@@ -2804,15 +2837,17 @@ def external_sources_card_html(cfg: dict) -> str:
 {compact_time_section(cfg, "EXTSRC_NASA_FIRMS", ("0","0","15","0"), ("1","0","0"))}
 {collapsible_close()}
 
-{collapsible_source_start("AIS Vessels", "AISstream.io vessel points filtered by range, speed, and max vessels.", bool_select("EXTSRC_AIS_VESSELS_ENABLE", cfg.get("EXTSRC_AIS_VESSELS_ENABLE","false")), bool_value(cfg.get("EXTSRC_AIS_VESSELS_ENABLE","false")), open=True, status_html=source_status_header_html(status, "ais_vessels"))}
+{collapsible_source_start("AIS Vessels", "AISstream + Open Waters vessel fusion filtered by range, speed, and max vessels.", bool_select("EXTSRC_AIS_VESSELS_ENABLE", cfg.get("EXTSRC_AIS_VESSELS_ENABLE","false")), bool_value(cfg.get("EXTSRC_AIS_VESSELS_ENABLE","false")), open=True, status_html=source_status_header_html(status, "ais_vessels"))}
 <div class="nhc-grid-2">
 <div class="source-column-stack">
 <div class="nhc-group"><div class="nhc-group-title">Connection</div>
 <div><label>AISstream API Key</label><input name="EXTSRC_AIS_VESSELS_API_KEY" value="" placeholder="{'Configured - leave blank to keep existing' if cfg.get('EXTSRC_AIS_VESSELS_API_KEY','') else 'Enter API key'}"><p class="help">Configured: {ais_key_configured}. Raw key is not shown after save.</p></div>
+<div><label>Open Waters AIScast Token (optional)</label><input name="EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN" value="" placeholder="{'Configured - leave blank to keep existing' if cfg.get('EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN','') else 'Anonymous access - no token needed'}"><p class="help">Uses a second concurrent WebSocket feed; token is optional for anonymous tier and never exposed after saving.</p></div>
+<div><label>WebSocket Connection Mode</label>{option_select("EXTSRC_AIS_VESSELS_CONNECTION_MODE", cfg.get("EXTSRC_AIS_VESSELS_CONNECTION_MODE","timed"), (("timed","Timed - use collection window and interval"),("continuous","Continuous - keep sockets open")), "timed")}<p class="help">Both providers use WebSockets. Continuous reconnects on interruption; Timed uses the existing connection window and update interval.</p></div>
 </div>
 <div class="nhc-group"><div class="nhc-group-title">Area / Limits</div>
 {text_input("EXTSRC_AIS_VESSELS_RANGE_MILES", "Range Radius (mi)", cfg.get("EXTSRC_AIS_VESSELS_RANGE_MILES","100"), "Runtime cap: 500 miles.")}
-{text_input("EXTSRC_AIS_VESSELS_MAX_FEATURES", "Max Vessels", cfg.get("EXTSRC_AIS_VESSELS_MAX_FEATURES","100"))}
+{text_input("EXTSRC_AIS_VESSELS_MAX_FEATURES", "Max Vessels", cfg.get("EXTSRC_AIS_VESSELS_MAX_FEATURES","1000"))}
 {text_input("EXTSRC_AIS_VESSELS_MIN_SPEED_KN", "Minimum Speed (kn)", cfg.get("EXTSRC_AIS_VESSELS_MIN_SPEED_KN","0"))}
 </div>
 {ais_diagnostics}
@@ -3476,6 +3511,52 @@ def priority_chain_card_html(token: str) -> str:
 {collapsible_close()}
 '''
 
+def backup_restore_card_html(admin_csrf: str) -> str:
+    """Separate forms outside the main setup form; never expose private secrets."""
+    if not admin_csrf:
+        return '<div class="card"><h2>Backup &amp; Restore</h2><p>Sign in to the secure administrator portal to access encrypted backups.</p></div>'
+    history = []
+    try:
+        for file in sorted(GATEWAY_BACKUP_DIR.glob("*.takgwb"), key=lambda x: x.stat().st_mtime, reverse=True)[:8]:
+            if file.is_file() and not file.is_symlink():
+                history.append(f'<li><a href="/gateway-backup-download?name={e(file.name)}">{e(file.name)}</a> &nbsp; <span class="help">{file.stat().st_size / (1024*1024):.1f} MB</span></li>')
+    except OSError:
+        history = []
+    history_html = '<ul>' + ''.join(history) + '</ul>' if history else '<p class="help">No local encrypted backups yet.</p>'
+    return f"""
+<details class="card" id="gateway-backup-restore" open>
+<summary class="card-header"><span class="chev" aria-hidden="true"></span><div class="title-block"><div class="title-row"><h2>Backup &amp; Restore</h2><span class="badge">Encrypted</span></div><div class="card-desc">Gateway settings, passwords, tokens, CA/private keys, issued and revoked certificates, source definitions and saved state. Independent of TAK Map and NDM.</div></div></summary>
+<div class="grid">
+<div>
+ <h3>Create Backup</h3>
+ <form method="post" action="/gateway-backup-create" autocomplete="off">
+  <input type="hidden" name="token" value="{e(admin_csrf)}">
+  <label>Backup encryption password</label><input type="password" name="backup_password" minlength="12" autocomplete="new-password" required>
+  <label>Confirm password</label><input type="password" name="backup_password_confirm" minlength="12" autocomplete="new-password" required>
+  <label style="display:flex;gap:8px;align-items:center;margin:12px 0;"><input type="checkbox" name="include_replay_history" value="yes" style="width:auto;"> Include historical Replay recordings (pauses active Gateway workers; may be large)</label>
+  <button type="submit">Create &amp; Download Encrypted Backup</button>
+ </form>
+</div>
+<div>
+ <h3>Restore Backup</h3>
+ <p class="help">Restores all saved Gateway credentials without re-entering them. The original encryption password is required. Restoring restarts Gateway services and ends the current portal session.</p>
+ <form method="post" action="/gateway-backup-restore" enctype="multipart/form-data" autocomplete="off" onsubmit="return confirm('Replace this TAK Gateway server configuration with the selected backup? A safety copy will be retained on the server.');">
+  <input type="hidden" name="token" value="{e(admin_csrf)}">
+  <label>Encrypted backup file (.takgwb)</label><input type="file" name="backup_file" accept=".takgwb" required>
+  <label>Backup encryption password</label><input type="password" name="backup_password" autocomplete="off" minlength="12" required>
+  <label>Type RESTORE to confirm</label><input name="confirm_restore" autocomplete="off" placeholder="RESTORE" required>
+  <button class="secondary" type="submit">Verify &amp; Restore</button>
+ </form>
+ <p class="help">Web restore supports files up to 64 MB. For larger archives, use <code>sudo tak-gateway backup restore FILE --apply</code>.</p>
+</div>
+</div>
+<hr><h3>Saved encrypted backups</h3>
+{history_html}
+<p class="help">Copy backups to storage outside this server. Passwords are never included unencrypted and are not stored in the portal. Generated NWS shapes, tile caches and temporary data are excluded.</p>
+</details>
+"""
+
+
 def form_html(token: str, message: str = "", base_url: str = "", credential_csrf_token: str = "") -> str:
     if not message:
         message = str(consume_setup_notice().get("message") or "")
@@ -3628,6 +3709,7 @@ def form_html(token: str, message: str = "", base_url: str = "", credential_csrf
 <div class="card"><button type="submit">Save</button><p class="help">After saving, run <code>sudo tak-gateway validate</code> and <code>sudo tak-gateway test</code> from SSH/terminal.</p></div>
 </form>
 {tak_map_enrollment_card_html(token, base_url, credential_csrf_token=credential_csrf_token)}
+{backup_restore_card_html(credential_csrf_token)}
 <footer class="release-footer" aria-label="TAK Gateway release information"><span>{e(package_version())}</span><span class="release-divider" aria-hidden="true">◆</span><span>{e(package_iteration())}</span></footer>
 </div>
 <script>
@@ -3990,15 +4072,17 @@ document.addEventListener('DOMContentLoaded', function () {{
     item = item || {{}};
     var start = String(item.start || '');
     var end = String(item.end || '');
+    var displayStart = String(item.display_start || start);
+    var displayEnd = String(item.display_end || end);
     var sizeDisplay = String(item.size_display || '');
     var durationDisplay = String(item.duration_display || '');
-    var periodName = String(item.name || start);
+    var periodName = String(item.name || displayStart);
     var durationSeconds = Number(item.duration_seconds || 0);
     if (!isFinite(durationSeconds)) durationSeconds = 0;
-    return '<div class="replay-period-row' + (selected ? ' selected' : '') + '" data-replay-period-row data-start-utc="' + replayEscapeHtml(item.start_utc || '') + '" data-end-utc="' + replayEscapeHtml(item.end_utc || '') + '" data-custom-start="' + replayEscapeHtml(replayLocalTextToInput(start)) + '" data-custom-end="' + replayEscapeHtml(replayLocalTextToInput(end)) + '" data-duration-seconds="' + replayEscapeHtml(String(durationSeconds)) + '" data-period-label="' + replayEscapeHtml(periodName) + '" data-size-display="' + replayEscapeHtml(sizeDisplay) + '">' +
+    return '<div class="replay-period-row' + (selected ? ' selected' : '') + '" data-replay-period-row data-start-utc="' + replayEscapeHtml(item.start_utc || '') + '" data-end-utc="' + replayEscapeHtml(item.end_utc || '') + '" data-parent-start-utc="' + replayEscapeHtml(item.parent_start_utc || item.start_utc || '') + '" data-parent-end-utc="' + replayEscapeHtml(item.parent_end_utc || item.end_utc || '') + '" data-chunk-safe="' + (item.daily_chunk_safe ? '1' : '0') + '" data-custom-start="' + replayEscapeHtml(replayLocalTextToInput(start)) + '" data-custom-end="' + replayEscapeHtml(replayLocalTextToInput(end)) + '" data-duration-seconds="' + replayEscapeHtml(String(durationSeconds)) + '" data-period-label="' + replayEscapeHtml(periodName) + '" data-size-display="' + replayEscapeHtml(sizeDisplay) + '">' +
       '<label class="replay-period-merge-check" title="Select recording"><input type="checkbox" class="replay-merge-select" aria-label="Select recording"></label>' +
-      '<div class="replay-period-main"><strong>' + replayEscapeHtml(periodName) + '</strong><span>' + replayEscapeHtml(start + '–' + end + ' · ' + durationDisplay) + '</span></div>' +
-      '<div class="replay-period-right"><div class="replay-period-meta">' + replayEscapeHtml(sizeDisplay) + '</div><div class="replay-period-actions"><button class="replay-period-rename" type="button" aria-label="Rename replay period" title="Rename">✎</button><button class="replay-period-delete-x" type="button" aria-label="Delete replay period" title="Delete">×</button></div></div>' +
+      '<div class="replay-period-main"><strong>' + replayEscapeHtml(periodName) + '</strong><span>' + replayEscapeHtml(displayStart + ' - ' + displayEnd + ' · ' + durationDisplay) + '</span></div>' +
+      '<div class="replay-period-right"><div class="replay-period-meta">' + replayEscapeHtml(sizeDisplay) + '</div><div class="replay-period-actions"><button class="replay-period-rename" type="button" aria-label="Rename replay period" title="Rename">✎</button><button class="replay-period-delete-x" type="button" aria-label="Delete replay period" title="Delete"' + (item.daily_chunk_safe ? '' : ' disabled') + '>×</button></div></div>' +
       '<div class="replay-period-rename-row"><input class="replay-period-rename-input" maxlength="100" value="' + replayEscapeHtml(periodName) + '" aria-label="Recording name"><button class="replay-period-rename-save" type="button">Save</button><button class="replay-period-rename-cancel" type="button">Cancel</button></div>' +
       '</div>';
   }}
@@ -4080,7 +4164,7 @@ document.addEventListener('DOMContentLoaded', function () {{
     var input = row.querySelector('.replay-period-rename-input');
     var name = input ? input.value : '';
     saveBtn.disabled = true;
-    var params = new URLSearchParams(); params.set('token', setupToken); params.set('start', row.getAttribute('data-start-utc') || ''); params.set('end', row.getAttribute('data-end-utc') || ''); params.set('name', name);
+    var params = new URLSearchParams(); params.set('token', setupToken); params.set('view', 'daily'); params.set('start', row.getAttribute('data-start-utc') || ''); params.set('end', row.getAttribute('data-end-utc') || ''); params.set('name', name);
     fetch('/replay-rename-period', {{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:params.toString()}}).then(function(r){{return r.json();}}).then(function(d){{if(!d.ok) throw new Error(d.error || 'Rename failed.'); row.setAttribute('data-period-label', d.name || name); var label=row.querySelector('.replay-period-main strong'); if(label)label.textContent=d.name||name; row.classList.remove('renaming'); showAutoApplyToast('Recording renamed.'); replayLastPeriodsSignature=''; if(window.requestReplayRefresh) window.requestReplayRefresh(true);}}).catch(function(e){{showAutoApplyToast(e.message || 'Rename failed.', true);}}).finally(function(){{saveBtn.disabled=false;}});
   }});
   var replayNameSave = document.getElementById('replayRecordingNameSave');
@@ -4233,8 +4317,17 @@ document.addEventListener('DOMContentLoaded', function () {{
   function updateReplayMergeSelection() {{
     var rows = replayMergeRows();
     var allRows = replaySelectableRows();
-    if (mergeSelection) mergeSelection.textContent = rows.length ? (rows.length + (rows.length === 1 ? ' recording selected' : ' recordings selected')) : 'Select recordings for delete or merge.';
-    if (mergeSelected) mergeSelected.disabled = rows.length !== 2;
+    if (mergeSelection) mergeSelection.textContent = rows.length ? (rows.length + (rows.length === 1 ? ' day selected' : ' days selected')) : 'Select days for delete; select two complete recordings to merge.';
+    var groups = {{}};
+    allRows.forEach(function(row) {{
+      var key = (row.getAttribute('data-parent-start-utc') || '') + '|' + (row.getAttribute('data-parent-end-utc') || '');
+      if (!groups[key]) groups[key] = {{total:0, checked:0}};
+      groups[key].total++;
+      if (rows.indexOf(row) !== -1) groups[key].checked++;
+    }});
+    var chosenGroups = Object.keys(groups).filter(function(key) {{ return groups[key].checked > 0; }});
+    var completeMerge = chosenGroups.length === 2 && chosenGroups.every(function(key) {{ return groups[key].checked === groups[key].total; }});
+    if (mergeSelected) mergeSelected.disabled = !completeMerge;
     if (deleteSelected) deleteSelected.disabled = rows.length === 0;
     if (selectAllButton) selectAllButton.textContent = allRows.length > 0 && rows.length === allRows.length ? 'Clear All' : 'Select All';
     if (rows.length <= 2) setReplayMergeMessage('', false);
@@ -4254,7 +4347,7 @@ document.addEventListener('DOMContentLoaded', function () {{
     if (!window.confirm('Delete ' + rows.length + ' selected Replay ' + noun + '? This permanently removes their recorded chunks and cannot be undone.')) return;
     deleteSelected.disabled = true;
     var ranges = rows.map(function(row) {{ return {{start:row.getAttribute('data-start-utc')||'', end:row.getAttribute('data-end-utc')||''}}; }});
-    var p = new URLSearchParams(); p.set('token', setupToken); p.set('ranges', JSON.stringify(ranges));
+    var p = new URLSearchParams(); p.set('token', setupToken); p.set('view', 'daily'); p.set('ranges', JSON.stringify(ranges));
     fetch('/replay-delete-periods', {{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:p.toString()}})
       .then(function(r){{return replayReadJsonResponse(r, 'Replay delete');}})
       .then(function(d){{if(!d.ok) throw new Error(d.error||'Delete failed.'); setReplayMergeMessage((d.entries_removed||rows.length) + ' Replay ' + noun + ' deleted.', false); showAutoApplyToast('Selected Replay entries deleted.'); replayLastPeriodsSignature=''; if(window.requestReplayRefresh) window.requestReplayRefresh(true);}})
@@ -4264,12 +4357,18 @@ document.addEventListener('DOMContentLoaded', function () {{
   updateReplayMergeSelection();
   if (mergeSelected) mergeSelected.addEventListener('click', function () {{
     var rows = replayMergeRows();
-    if (rows.length !== 2) {{ setReplayMergeMessage('Select exactly two adjacent recordings.', true); return; }}
-    var name = window.prompt('Merged recording name', rows[0].getAttribute('data-period-label') || '');
+    var parents = {{}};
+    rows.forEach(function(row) {{
+      var k = (row.getAttribute('data-parent-start-utc') || '') + '|' + (row.getAttribute('data-parent-end-utc') || '');
+      if (!parents[k]) parents[k] = {{start:row.getAttribute('data-parent-start-utc')||'', end:row.getAttribute('data-parent-end-utc')||'', label:row.getAttribute('data-period-label')||''}};
+    }});
+    var groups = Object.keys(parents).map(function(k){{return parents[k];}}).sort(function(a,b){{return Date.parse(a.start)-Date.parse(b.start);}});
+    if (groups.length !== 2 || mergeSelected.disabled) {{ setReplayMergeMessage('Select every day belonging to exactly two adjacent recordings.', true); return; }}
+    var name = window.prompt('Merged recording name', groups[0].label);
     if (name === null) return;
     mergeSelected.disabled = true;
     setReplayMergeMessage('', false);
-    var p = new URLSearchParams(); p.set('token',setupToken); p.set('first_start',rows[0].getAttribute('data-start-utc')||''); p.set('first_end',rows[0].getAttribute('data-end-utc')||''); p.set('second_start',rows[1].getAttribute('data-start-utc')||''); p.set('second_end',rows[1].getAttribute('data-end-utc')||''); p.set('name',name);
+    var p = new URLSearchParams(); p.set('token',setupToken); p.set('first_start',groups[0].start); p.set('first_end',groups[0].end); p.set('second_start',groups[1].start); p.set('second_end',groups[1].end); p.set('name',name);
     fetch('/replay-merge-periods',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:p.toString()}}).then(function(r){{return r.json();}}).then(function(d){{if(!d.ok) throw new Error(d.error||'Merge failed.'); setReplayMergeMessage('Recordings merged successfully.', false); showAutoApplyToast('Recordings merged.'); replayLastPeriodsSignature=''; if(window.requestReplayRefresh) window.requestReplayRefresh(true);}}).catch(function(e){{setReplayMergeMessage(e.message||'Merge failed.',true);}}).finally(function(){{updateReplayMergeSelection();}});
   }});
   if (rebuildIndexButton) rebuildIndexButton.addEventListener('click', function () {{
@@ -4475,7 +4574,7 @@ document.addEventListener('DOMContentLoaded', function () {{
     if (typeof updateReplayMergeSelection === 'function') updateReplayMergeSelection();
     var selectedRow = replayPeriodList.querySelector('[data-replay-period-row].selected') || replayPeriodList.querySelector('[data-replay-period-row]');
     if (selectedRow) setReplayCustomFromPeriod(selectedRow);
-    if (replayCustomRangeText) replayCustomRangeText.textContent = String((periods[0] && periods[0].start || '') + '–' + (periods[periods.length - 1] && periods[periods.length - 1].end || ''));
+    if (replayCustomRangeText) replayCustomRangeText.textContent = String((periods[0] && (periods[0].display_start || periods[0].start) || '') + ' - ' + (periods[periods.length - 1] && (periods[periods.length - 1].display_end || periods[periods.length - 1].end) || ''));
     syncReplayPeriodThumb();
   }}
   function applyReplayDynamicStatus(status) {{
@@ -5508,7 +5607,7 @@ class TakGatewayThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "tak-gateway-setup/20.0-i211"
+    server_version = "tak-gateway-setup/20.0-i215"
 
     def safe_write(self, raw: bytes) -> bool:
         """Write a response body without logging expected browser disconnects."""
@@ -5549,6 +5648,114 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.safe_write(raw)
+
+    def send_gateway_backup_download(self, path: Path) -> None:
+        size = path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                if not self.safe_write(block):
+                    break
+
+    def gateway_backup_admin_ok(self, token: str | None = None) -> bool:
+        """Never accept the bootstrap PIN or a direct HTTP request for secrets."""
+        csrf = self.credential_csrf_token() if web_auth_complete() else ""
+        return bool(
+            self.trusted_nginx_client() and self.authorized("") and csrf
+            and (token is None or bool(token) and secrets.compare_digest(token, csrf))
+        )
+
+    def gateway_backup_restart_runtime(self, active_names: list[str]) -> None:
+        # Keep the portal response intact before restarting the process itself.
+        try:
+            subprocess.run(["/usr/local/bin/tak-gateway-auth", "configure-nginx"], check=False, timeout=30)
+            for name in active_names:
+                subprocess.run(["systemctl", "start", name], check=False, timeout=30)
+            subprocess.run(["systemctl", "try-restart", "nginx.service"], check=False, timeout=30)
+        finally:
+            time.sleep(0.4)
+            subprocess.run(["systemctl", "restart", "tak-gateway-setup-web.service"], check=False, timeout=30)
+
+    def handle_gateway_backup_post(self, path: str, fields: dict, files: dict) -> None:
+        if not self.gateway_backup_admin_ok(str(fields.get("token") or "")):
+            self.send_html("<h1>Forbidden</h1><p>Secure administrator login and session CSRF token required.</p>", 403)
+            return
+        if not GATEWAY_BACKUP_LOCK.acquire(blocking=False):
+            self.send_html("<h1>Backup busy</h1><p>Another backup or restore is running.</p>", 409)
+            return
+        try:
+            password = str(fields.get("backup_password") or "")
+            if path == "/gateway-backup-create":
+                if password != fields.get("backup_password_confirm"):
+                    raise BackupError("Backup password confirmation does not match.")
+                selected = fields.get("include_replay_history") == "yes"
+                stopped = []
+                try:
+                    if selected:
+                        # Replay archive + index are a consistent unit. Pause
+                        # live writers only if the operator requests history.
+                        for name in GATEWAY_BACKUP_WORKER_SERVICES:
+                            if subprocess.run(["systemctl", "is-active", "--quiet", name], check=False).returncode:
+                                continue
+                            if subprocess.run(["systemctl", "stop", name], check=False).returncode:
+                                raise BackupError("Unable to pause " + name + " for Replay backup.")
+                            stopped.append(name)
+                    archive, _ = gateway_backup_create(password, include_replay=selected, version=package_version() + "-" + package_iteration())
+                finally:
+                    for name in stopped:
+                        subprocess.run(["systemctl", "start", name], check=False)
+                self.send_gateway_backup_download(archive)
+                return
+            if path == "/gateway-backup-restore":
+                if fields.get("confirm_restore") != "RESTORE":
+                    raise BackupError("Type RESTORE to confirm replacement of Gateway configuration.")
+                incoming = files.get("backup_file")
+                if not incoming or not incoming.filename.endswith(".takgwb"):
+                    raise BackupError("Choose a .takgwb Gateway encrypted backup file.")
+                GATEWAY_BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(GATEWAY_BACKUP_DIR, 0o700)
+                fd, tmpname = tempfile.mkstemp(prefix=".incoming-", suffix=".takgwb", dir=GATEWAY_BACKUP_DIR)
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(incoming.content)
+                    os.chmod(tmpname, 0o600)
+                    incoming_file = Path(tmpname)
+                    preview = gateway_backup_verify(incoming_file, password)  # stop nothing before authentication
+                    gateway_backup_ensure_compatible(preview, package_version() + "-" + package_iteration())
+                    active = [name for name in GATEWAY_BACKUP_WORKER_SERVICES
+                              if subprocess.run(["systemctl", "is-active", "--quiet", name], check=False).returncode == 0]
+                    stopped = []
+                    try:
+                        for name in active:
+                            if subprocess.run(["systemctl", "stop", name], check=False).returncode:
+                                raise BackupError("Could not stop " + name + "; no restore applied.")
+                            stopped.append(name)
+                        result = gateway_backup_restore_files(incoming_file, password, apply=True)
+                    except Exception:
+                        for name in stopped:
+                            subprocess.run(["systemctl", "start", name], check=False)
+                        raise
+                    # Existing sessions are invalid after restoring another CA/registry.
+                    AUTH_SESSIONS.clear()
+                    self.send_html("<h1>TAK Gateway restored</h1><p>Restored " + e(str(result["restored_files"]))
+                                   + " files from " + e(str(preview.get("source_version")))
+                                   + ". Gateway services and the secure portal are restarting."
+                                   + " Sign in again after the restart.</p>", 200)
+                    threading.Thread(target=self.gateway_backup_restart_runtime, args=(active,), daemon=True).start()
+                    return
+                finally:
+                    Path(tmpname).unlink(missing_ok=True)
+            self.send_html("<h1>Not found</h1>", 404)
+        except (BackupError, ValueError, OSError) as exc:
+            self.send_html("<h1>Backup or restore failed</h1><p>" + e(str(exc)) + "</p>", 400)
+        finally:
+            GATEWAY_BACKUP_LOCK.release()
 
     def send_tile(self, raw: bytes, cache_seconds: int, meta: Optional[Dict[str, Any]] = None, content_type: str = "image/png") -> None:
         meta = dict(meta or {})
@@ -6355,6 +6562,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(LOGIN_BACKGROUND_PATH.read_bytes(), "image/png", cache_seconds=604800)
             return
 
+        if path == "/gateway-backup-download":
+            if not self.gateway_backup_admin_ok():
+                self.send_html("<h1>Forbidden</h1><p>Secure administrator login required.</p>", 403)
+                return
+            wanted = (parse_qs(parsed.query).get("name") or [""])[0]
+            if wanted != Path(wanted).name or not wanted.endswith(".takgwb"):
+                self.send_html("<h1>Invalid backup file</h1>", 400)
+                return
+            local = GATEWAY_BACKUP_DIR / wanted
+            if not local.is_file() or local.is_symlink():
+                self.send_html("<h1>Backup not found</h1>", 404)
+                return
+            self.send_gateway_backup_download(local)
+            return
+
         if path.startswith("/api/replay/v1/"):
             self.handle_replay_api(parsed)
             return
@@ -6607,10 +6829,25 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_controller_api_post(parsed)
             return
         parsed = urlparse(self.path)
-        if parsed.path not in ("/login", "/setup", "/setup/", "/cert-assistant", "/ots-cert-run", "/ots-test", "/basemaps-add-file", "/basemaps-add-url", "/basemaps-delete", "/basemaps-push", "/replay-start", "/replay-stop", "/replay-pause", "/replay-resume", "/replay-back", "/replay-seek", "/replay-clear", "/replay-delete-period", "/replay-delete-periods", "/replay-rename-period", "/replay-merge-periods", "/replay-rebuild-index", "/setup-ui-state", "/toggle-apply", "/auth-create-client-cert", "/auth-ack-recovery", "/replay-enrollment-configure", "/tak-map-enrollment-configure", "/security-policy-save", "/tak-rig-cert-create", "/security-cert-revoke"):
+        if parsed.path not in ("/login", "/setup", "/setup/", "/cert-assistant", "/ots-cert-run", "/ots-test", "/basemaps-add-file", "/basemaps-add-url", "/basemaps-delete", "/basemaps-push", "/replay-start", "/replay-stop", "/replay-pause", "/replay-resume", "/replay-back", "/replay-seek", "/replay-clear", "/replay-delete-period", "/replay-delete-periods", "/replay-rename-period", "/replay-merge-periods", "/replay-rebuild-index", "/setup-ui-state", "/toggle-apply", "/auth-create-client-cert", "/auth-ack-recovery", "/replay-enrollment-configure", "/tak-map-enrollment-configure", "/security-policy-save", "/tak-rig-cert-create", "/security-cert-revoke", "/gateway-backup-create", "/gateway-backup-restore"):
             self.send_html("<h1>Not found</h1>", 404)
             return
+        if parsed.path == "/gateway-backup-restore":
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                content_length = 0
+            if not (1 <= content_length <= GATEWAY_WEB_RESTORE_MAX_UPLOAD):
+                self.send_html("<h1>Archive too large</h1><p>Web restore limit is 64 MB. Use the Gateway backup restore CLI for larger archives.</p>", 413)
+                return
+        # Reject unauthenticated backup posts before parsing potentially large bodies.
+        if parsed.path in ("/gateway-backup-create", "/gateway-backup-restore") and not self.gateway_backup_admin_ok():
+            self.send_html("<h1>Forbidden</h1><p>Secure administrator session required.</p>", 403)
+            return
         fields, files = parse_post_form(self)
+        if parsed.path in ("/gateway-backup-create", "/gateway-backup-restore"):
+            self.handle_gateway_backup_post(parsed.path, fields, files)
+            return
         if parsed.path == "/login":
             if not web_auth_complete():
                 self.send_redirect("/setup/")
@@ -6901,7 +7138,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 start = replay_parse_time_input(fields.get("start", "")); end = replay_parse_time_input(fields.get("end", ""))
                 if start is None or end is None or end <= start: raise ValueError("Choose a valid replay period.")
-                res = rename_replay_period(start, end, fields.get("name", ""))
+                res = (rename_replay_daily_period(start, end, fields.get("name", "")) if fields.get("view") == "daily" else rename_replay_period(start, end, fields.get("name", "")))
                 self.send_json(res)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
@@ -6920,7 +7157,7 @@ class Handler(BaseHTTPRequestHandler):
                     if start is None or end is None or end <= start:
                         raise ValueError("Choose valid Replay entries to delete.")
                     ranges.append((start, end))
-                res = replay_delete_periods(ranges)
+                res = delete_replay_daily_periods(ranges) if fields.get("view") == "daily" else replay_delete_periods(ranges)
                 self.send_json(res)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, status=400)
@@ -6984,7 +7221,7 @@ class Handler(BaseHTTPRequestHandler):
                     end = replay_parse_time_input(fields.get("TAKGW_REPLAY_DELETE_END", ""))
                     if start is None or end is None or end <= start:
                         raise ValueError("Choose a valid replay period to delete.")
-                    res = replay_delete_period(start, end)
+                    res = (delete_replay_daily_periods([(start, end)]) if fields.get("TAKGW_REPLAY_DELETE_VIEW") == "daily" else replay_delete_period(start, end))
                     write_replay_ui_notice(f"Replay period deleted. Chunks removed: {res.get('chunks_removed', 0)}.", "success")
                     self.send_redirect("/setup/")
                     return
@@ -7132,6 +7369,10 @@ class Handler(BaseHTTPRequestHandler):
         external_prev = parse_env(EXTERNAL_ENV)
         firms_map_key = val("EXTSRC_NASA_FIRMS_MAP_KEY", "").strip() or external_prev.get("EXTSRC_NASA_FIRMS_MAP_KEY", "")
         ais_api_key = val("EXTSRC_AIS_VESSELS_API_KEY", "").strip() or external_prev.get("EXTSRC_AIS_VESSELS_API_KEY", "")
+        ais_openwaters_token = val("EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN", "").strip() or external_prev.get("EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN", "")
+        ais_mode = val("EXTSRC_AIS_VESSELS_CONNECTION_MODE", external_prev.get("EXTSRC_AIS_VESSELS_CONNECTION_MODE", "timed")).strip().lower()
+        if ais_mode not in ("timed", "continuous"):
+            ais_mode = "timed"
         write_ais_watchlist(val("EXTSRC_AIS_VESSELS_WATCHLIST_TEXT", ""))
 
         nhc_lat_default = external_prev.get("EXTSRC_NHC_TEST_CENTER_LAT", "29.859597")
@@ -7220,8 +7461,10 @@ class Handler(BaseHTTPRequestHandler):
 
             "EXTSRC_AIS_VESSELS_ENABLE": val("EXTSRC_AIS_VESSELS_ENABLE", "false"),
             "EXTSRC_AIS_VESSELS_API_KEY": ais_api_key,
+            "EXTSRC_AIS_VESSELS_OPENWATERS_TOKEN": ais_openwaters_token,
+            "EXTSRC_AIS_VESSELS_CONNECTION_MODE": ais_mode,
             "EXTSRC_AIS_VESSELS_RANGE_MILES": val("EXTSRC_AIS_VESSELS_RANGE_MILES", "100"),
-            "EXTSRC_AIS_VESSELS_MAX_FEATURES": val("EXTSRC_AIS_VESSELS_MAX_FEATURES", "100"),
+            "EXTSRC_AIS_VESSELS_MAX_FEATURES": val("EXTSRC_AIS_VESSELS_MAX_FEATURES", "1000"),
             "EXTSRC_AIS_VESSELS_MIN_SPEED_KN": val("EXTSRC_AIS_VESSELS_MIN_SPEED_KN", "0"),
             "EXTSRC_AIS_VESSELS_FILTER": normalize_ais_filter_storage_gui(val("EXTSRC_AIS_VESSELS_FILTER", external_prev.get("EXTSRC_AIS_VESSELS_FILTER", "all"))),
             "EXTSRC_AIS_VESSELS_COLLECTION_WINDOW_SECONDS": val("EXTSRC_AIS_VESSELS_COLLECTION_WINDOW_SECONDS", "45"),

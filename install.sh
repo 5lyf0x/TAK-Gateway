@@ -10,6 +10,20 @@ fi
 
 echo "Installing TAK Gateway public setup and runtime layer..."
 
+# Native portable backups require authenticated AES-256-GCM encryption.
+# Install this before touching the existing Gateway services or credentials.
+if ! /usr/bin/env python3 -c 'from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes' >/dev/null 2>&1; then
+  echo "Installing TAK Gateway Backup & Restore dependency: python3-cryptography"
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 && \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y python3-cryptography >/dev/null 2>&1 || true
+  fi
+  if ! /usr/bin/env python3 -c 'from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes' >/dev/null 2>&1; then
+    echo "ERROR: Cannot install required python3-cryptography; existing Gateway deployment unchanged." >&2
+    exit 1
+  fi
+fi
+
 ensure_tak_gateway_tmpfiles_rule() {
   local tmpfiles="/etc/tmpfiles.d/tak-gateway.conf"
   mkdir -p "$(dirname "${tmpfiles}")"

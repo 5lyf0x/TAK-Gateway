@@ -1,3 +1,38 @@
+## v1.1.0 i215
+
+- Add Gateway-only Backup & Restore to the secure Web Portal; preserve configuration, tokens, private keys, issued/revoked certificate registry, saved source-extension definitions/secrets, custom basemaps and persistent metadata.
+- Encrypt portable backups with AES-256-GCM and password-derived keys; validate authenticated archive integrity and SHA-256 per file before restoration.
+- Exclude generated NWS geometry, provider caches and temporary data; Replay recording history is an explicit opt-in.
+- Add verified backup creation/download, restore confirmation, compatibility preflight and protected pre-restore rollback snapshots; offer CLI backup, verify and restore operations.
+- Enforce authenticated administrator HTTPS sessions and CSRF checks for backup actions. Reject symlinks and unmanaged external certificate/private-key dependencies rather than generating incomplete archives.
+- Preserve existing i214 AIS WebSocket source behavior and all Gateway application data during an in-place upgrade. i214 remains the unchanged rollback package.
+
+## v1.1.0 i214
+- Dual AIS WebSocket sources (AISstream + Open Waters AIScast)
+- Timed/Continuous collection setting
+- Stable MMSI deduplication and per-provider health
+- Class B position report support
+- Backward-compatible state preservation
+
+## v1.1.0 i213
+
+- Split the Playback card's Available replay data list into up-to-24-hour recording entries anchored at each recording's start, aligned to compressed chunk boundaries for safe deletion.
+- Expand the scrollable entry list from 152 to 456 pixels on desktop; preserve a viewport-aware smaller-screen height.
+- Display full-year date ranges consistently as `Jan 01 2026 19:32 - Jan 02 2026 19:32`, including both years across year boundaries.
+- Keep selected-day playback, seeking, speed calculations, selection, and scroll position synchronized during automatic refresh, with authentic recording gaps visible.
+- Allow individual day renames without modifying canonical Replay API period identities; delete selected daily chunks only, rejecting stale or unsafe selections so neighboring data is preserved.
+- Require selection of all day entries from exactly two original recordings to enable the existing recording-merge operation; preserve original merge validation and 2-hour gap limit.
+- Preserve the existing Replay API period IDs, manifests, search, state checkpoints and recordings, plus Gateway Data, certificate management, and i212 NHC current-storm circle behavior.
+- Add regression tests for 14-day/24-hour split, year-spanning timestamps, chunk-aligned boundaries, safe daily deletion, rename, and API isolation. i212 remains the rollback package.
+
+## v1.1.0 i212
+
+- Restore the missing NOAA NHC current-storm (0-hour) circular footprint as a separately published filled polygon centered on the current storm position.
+- Derive the current footprint from the same official forecast position / 34-kt wind-radius inputs as the existing arrival bands, retaining established fill transparency, styling, stable CoT identity, and cleanup lifecycle.
+- Preserve the existing +12h/+24h/+36h and later forecast band and contour calculations; the current circle fills the previously unrendered center without changing downstream band geometry.
+- Add Shapely and dependency-safe fallback regressions for current circle presence, valid nonoverlapping geometry, stable CoT publication, and forecast geometry preservation.
+- Preserve all i211 gateway security, certificate revocation, Gateway Data, Replay API, Direct Feed, and source features. i211 remains the validated rollback package.
+
 ## v1.1.0 i211
 
 - Replace the lengthy iteration-history README with the concise TAK Map-style feature overview, including integrations, security guidance, and install commands.

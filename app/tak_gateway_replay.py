@@ -4617,6 +4617,206 @@ def replay_periods(base: Optional[Path] = None, apply_metadata: bool = True) -> 
         periods.insert(first_index, merged)
     return periods
 
+# i213: The Playback card presents chunk-safe, up-to-24-hour slices. The
+# canonical recording periods / IDs are intentionally unchanged for Replay API
+# clients, state checkpoints, period search and existing recording management.
+def replay_daily_periods(base: Optional[Path] = None,
+                         periods: Optional[List[Dict[str, Any]]] = None,
+                         windows: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Split only the UI view; never split a recorded compressed chunk.
+
+    A boundary that falls inside a compressed chunk moves to that chunk's
+    boundary. This keeps each entry's set of files disjoint, so deleting one
+    displayed day cannot delete any data used by another day.
+    """
+    base = base or replay_dir()
+    periods = replay_periods(base) if periods is None else periods
+    windows = replay_windows(base) if windows is None else windows
+    by_path = {str(w.get("path")): w for w in windows if w.get("path")}
+    meta = period_metadata()
+    overrides = {}
+    for item in meta.get("daily_names", []):
+        if isinstance(item, dict):
+            overrides[(str(item.get("start_utc") or ""), str(item.get("end_utc") or ""))] = str(item.get("name") or "")
+
+    def parse(value):
+        try:
+            return ensure_utc(dt.datetime.fromisoformat(str(value or "").replace("Z", "+00:00")))
+        except (ValueError, TypeError):
+            return None
+
+    def display(value):
+        try:
+            return dt.datetime.strptime(fmt_server_local(value), "%Y-%m-%d %H:%M").strftime("%b %d %Y %H:%M")
+        except (ValueError, TypeError):
+            return str(fmt_server_local(value))
+
+    output = []
+    for parent in periods:
+        parent_start = parse(parent.get("start_utc"))
+        parent_end = parse(parent.get("end_utc"))
+        if parent_start is None or parent_end is None or parent_end <= parent_start:
+            continue
+        chunks = []
+        for raw_path in parent.get("paths") or []:
+            w = by_path.get(str(raw_path))
+            if not w:
+                continue
+            a, b = parse(w.get("start_utc")), parse(w.get("end_utc"))
+            if a is None or b is None or b <= a:
+                continue
+            chunks.append((a, b, w))
+        chunks.sort(key=lambda x: (x[0], x[1], str(x[2].get("path"))))
+        if not chunks:
+            # Conservative read-only fallback during period-index rebuilding.
+            # Do not expose an unsafe partial-window Delete operation.
+            row = dict(parent)
+            row.update({"parent_start_utc": parent.get("start_utc"),
+                        "parent_end_utc": parent.get("end_utc"),
+                        "daily_chunk_safe": False,
+                        "display_start": display(parent_start), "display_end": display(parent_end)})
+            output.append(row)
+            continue
+
+        def emit(parts):
+            if not parts:
+                return
+            a, b = parts[0][0], max(x[1] for x in parts)
+            size = sum(int(x[2].get("size_bytes") or 0) for x in parts)
+            old_name = str(parent.get("name") or "")
+            # Auto-generated recording names are formatted consistently with
+            # the new date preference; user-supplied names remain unchanged.
+            name = display(a) if not old_name or re.fullmatch(r"\d{2}-\d{2}-\d{4} \d{2}:\d{2}", old_name) else old_name
+            key = (a.isoformat(), b.isoformat())
+            if overrides.get(key):
+                name = overrides[key]
+            row = dict(parent)
+            row.update({
+                "start": fmt_server_local(a), "end": fmt_server_local(b),
+                "start_utc": a.isoformat(), "end_utc": b.isoformat(),
+                "display_start": display(a), "display_end": display(b),
+                "name": name, "size_bytes": size, "size_display": fmt_bytes(size),
+                "duration_seconds": max(0, int((b-a).total_seconds())),
+                "duration_display": format_duration(max(0, int((b-a).total_seconds()))),
+                "chunk_count": len(parts),
+                "paths": [str(x[2].get("path")) for x in parts],
+                "event_count": sum(int(x[2].get("event_count") or 0) for x in parts),
+                "sources": sorted(set(str(src) for x in parts for src in x[2].get("sources") or [])),
+                "parent_start_utc": parent.get("start_utc"),
+                "parent_end_utc": parent.get("end_utc"),
+                "daily_chunk_safe": all((x[1]-x[0]) <= dt.timedelta(days=1) for x in parts),
+            })
+            output.append(row)
+
+        parts = []
+        anchor_time = chunks[0][0]
+        cutoff = anchor_time + dt.timedelta(days=1)
+        last_end = None
+        for a, b, w in chunks:
+            # Actual recorder gaps must remain visible, including merged
+            # recordings with intentional gaps, not only cross-period gaps.
+            if parts and ((b > cutoff) or (last_end is not None and a > last_end + dt.timedelta(seconds=120))):
+                emit(parts)
+                parts = []
+                anchor_time = a
+                cutoff = anchor_time + dt.timedelta(days=1)
+                last_end = None
+            parts.append((a, b, w))
+            last_end = max(last_end, b) if last_end else b
+        emit(parts)
+    return output
+
+
+def rename_replay_daily_period(start: dt.datetime, end: dt.datetime, name: Any,
+                               base: Optional[Path] = None) -> Dict[str, Any]:
+    """Rename a displayed day, retaining canonical period names and IDs."""
+    base = base or replay_dir()
+    a, b = ensure_utc(start), ensure_utc(end)
+    if b <= a:
+        raise ValueError("Choose a valid daily recording.")
+    if next((p for p in replay_periods(base) if _same_period(p, a, b)), None):
+        # Full-length daily entries retain historical rename semantics.
+        return rename_replay_period(a, b, name)
+    if not any(_same_period(p, a, b) and p.get("daily_chunk_safe") for p in replay_daily_periods(base)):
+        raise ValueError("This daily entry changed. Refresh and try again.")
+    chosen = normalize_recording_name(name, a)
+    with _write_lock:
+        data = period_metadata()
+        entries = [x for x in data.get("daily_names", []) if isinstance(x, dict) and not _same_period(x, a, b)]
+        entries.append({"start_utc": a.isoformat(), "end_utc": b.isoformat(), "name": chosen})
+        data["daily_names"] = entries[-2000:]
+        write_json(REPLAY_PERIOD_METADATA, data)
+    replay_period_index_touch(base, metadata_reason="daily-rename")
+    return {"ok": True, "name": chosen, "start_utc": a.isoformat(), "end_utc": b.isoformat()}
+
+
+def delete_replay_daily_periods(ranges: Iterable[Tuple[dt.datetime, dt.datetime]],
+                                base: Optional[Path] = None) -> Dict[str, Any]:
+    """Delete only chunks exclusively assigned to the selected daily rows."""
+    base = base or replay_dir()
+    requested = []
+    for start, end in ranges:
+        a, b = ensure_utc(start), ensure_utc(end)
+        if b <= a:
+            raise ValueError("Choose a valid daily replay entry.")
+        if not any(abs((a-x).total_seconds()) <= 2 and abs((b-y).total_seconds()) <= 2 for x, y in requested):
+            requested.append((a, b))
+    if not requested:
+        raise ValueError("Choose a daily replay entry to delete.")
+    parents = replay_periods(base)
+    dayrows = replay_daily_periods(base, parents)
+    selected = []
+    for a, b in requested:
+        row = next((p for p in dayrows if _same_period(p, a, b)), None)
+        if row is None or not row.get("daily_chunk_safe"):
+            raise ValueError("Replay data changed or its index is incomplete. Refresh and try again; no data was deleted.")
+        if row.get("session_active") and b >= utc_now() - dt.timedelta(minutes=2):
+            raise ValueError("Stop recording before deleting the active recording's newest day.")
+        if row not in selected:
+            selected.append(row)
+    to_delete = {str(p) for row in selected for p in row.get("paths") or []}
+    retained = {str(p) for row in dayrows if row not in selected for p in row.get("paths") or []}
+    if not to_delete or to_delete & retained:
+        raise ValueError("The selected day shares chunks with another entry. No data was deleted.")
+    # Only prune canonical period identity and rename/merge metadata when every
+    # day belonging to that original recording has been selected.
+    full_parents = [p for p in parents if set(str(x) for x in p.get("paths") or []) <= to_delete]
+    if full_parents:
+        try:
+            _replay_period_identity_reconcile(base, parents)
+        except Exception:
+            pass
+
+    removed_paths = []
+    removed_bytes = 0
+    for name in sorted(to_delete):
+        p = Path(name)
+        if not p.is_file():
+            continue
+        try:
+            sz = p.stat().st_size
+            p.unlink()
+            removed_paths.append(p)
+            removed_bytes += sz
+        except OSError:
+            continue
+    if full_parents:
+        _replay_cleanup_deleted_period_metadata(full_parents, base)
+    with _write_lock:
+        data = period_metadata()
+        data["daily_names"] = [item for item in data.get("daily_names", [])
+                               if isinstance(item, dict) and not any(_same_period(item, a, b) for a, b in requested)]
+        write_json(REPLAY_PERIOD_METADATA, data)
+    if removed_paths:
+        replay_period_index_remove_paths(removed_paths, base)
+    invalidate_chunk_index(base)
+    invalidate_controller_recordings_cache()
+    write_status({"last_period_delete": now_iso(), "period_entries_removed": len(selected),
+                  "period_chunks_removed": len(removed_paths), "period_bytes_removed": removed_bytes})
+    return {"ok": True, "entries_removed": len(selected), "chunks_removed": len(removed_paths),
+            "bytes_removed": removed_bytes, "bytes_removed_display": fmt_bytes(removed_bytes)}
+
+
 def format_duration(seconds: int) -> str:
     seconds = max(0, int(seconds))
     days, rem = divmod(seconds, 86400)

@@ -143,7 +143,7 @@ def test_provider_provenance_is_preserved_in_cot() -> None:
     cot = aircraft_to_cot(ac, stale_seconds=70)
     assert cot is not None
     assert 'provider="ADSB.lol"' in cot
-    assert 'version="i211"' in cot
+    assert 'version="i215"' in cot
 
 
 

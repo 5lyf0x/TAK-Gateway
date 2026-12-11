@@ -834,22 +834,115 @@ def cert_import(args: argparse.Namespace) -> int:
     return 1
 
 
+def _backup_password(*, confirm: bool = False) -> str:
+    password = getpass.getpass("Backup encryption password: ")
+    if confirm and getpass.getpass("Confirm backup password: ") != password:
+        raise ValueError("Backup passwords do not match.")
+    return password
+
+
 def backup_create(args: argparse.Namespace) -> int:
+    """Create portable authenticated config archive; never save plaintext keys."""
     if not is_root():
-        print("Run with sudo so backup can read /etc/tak-gateway.")
+        print("Run with sudo so backup includes certificate keys and saved credentials.", file=sys.stderr)
         return 2
-    ensure_dirs()
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = BACKUP_DIR / f"tak-gateway-config-{stamp}.tar.gz"
-    with tarfile.open(out, "w:gz") as tar:
-        if ETC_DIR.exists():
-            tar.add(ETC_DIR, arcname="etc/tak-gateway")
+    from tak_gateway_backup import BackupError, create
     try:
-        os.chmod(out, 0o600)
-    except PermissionError:
-        pass
-    print(out)
-    return 0
+        password = _backup_password(confirm=True)
+        stopped = []
+        try:
+            if args.include_replay_history:
+                # Replay metadata/chunks need a stable snapshot. Default
+                # settings-only backups do NOT interrupt any live service.
+                print("Pausing active Gateway workers for a consistent Replay-history backup.")
+                for name in dict.fromkeys(KNOWN_SERVICES):
+                    if name == SETUP_WEB_SERVICE:
+                        continue
+                    if subprocess.run(["systemctl", "is-active", "--quiet", name], check=False).returncode:
+                        continue
+                    if subprocess.run(["systemctl", "stop", name], check=False).returncode:
+                        raise BackupError("Could not pause " + name + " for Replay backup.")
+                    stopped.append(name)
+            path, manifest = create(
+                password,
+                output=Path(args.output) if args.output else None,
+                include_replay=args.include_replay_history,
+                version="v1.1.0-" + (Path("/opt/tak-gateway/ITERATION").read_text().strip()
+                                    if Path("/opt/tak-gateway/ITERATION").is_file() else "unknown"),
+            )
+        finally:
+            for name in stopped:
+                subprocess.run(["systemctl", "start", name], check=False)
+        print("Backup created: " + str(path))
+        print(f"Verified inventory: {len(manifest['files'])} files; Replay history: {'included' if args.include_replay_history else 'excluded'}")
+        print("Store the encrypted archive AND its password on separate storage.")
+        return 0
+    except (BackupError, ValueError, OSError) as exc:
+        print("Backup failed: " + str(exc), file=sys.stderr)
+        return 1
+
+
+def backup_verify(args: argparse.Namespace) -> int:
+    from tak_gateway_backup import BackupError, verify
+    try:
+        manifest = verify(Path(args.archive), _backup_password())
+        print(json.dumps({
+            "verified": True, "files": len(manifest['files']),
+            "source_version": manifest['source_version'],
+            "created_utc": manifest['created_utc'],
+            "include_replay_history": manifest['include_replay_history'],
+        }, indent=2))
+        return 0
+    except (BackupError, ValueError, OSError) as exc:
+        print("Backup verification failed: " + str(exc), file=sys.stderr)
+        return 1
+
+
+def backup_restore(args: argparse.Namespace) -> int:
+    if not is_root():
+        print("Run with sudo so restore can write Gateway settings and private keys.", file=sys.stderr)
+        return 2
+    from tak_gateway_backup import BackupError, verify, restore_files, ensure_compatible
+    path = Path(args.archive)
+    try:
+        password = _backup_password()
+        manifest = verify(path, password)  # authenticate BEFORE stopping services
+        current_version = (Path("/opt/tak-gateway/VERSION").read_text().strip()
+                           + "-" + Path("/opt/tak-gateway/ITERATION").read_text().strip())
+        ensure_compatible(manifest, current_version)
+        print(f"Verified TAK Gateway backup: {len(manifest['files'])} files, from {manifest['source_version']}")
+        print("This restores TAK Gateway configuration, private keys and managed persistent state.")
+        if not args.apply:
+            print("Preview only. Add --apply to restore this backup.")
+            return 0
+        if input("Type RESTORE to apply the selected backup: ").strip() != "RESTORE":
+            print("Restore canceled.")
+            return 2
+        # Stop all writers and the Web Portal while applying settings. Existing
+        # service enablement is preserved. Never touch TAK Map or NDM services.
+        service_names = list(KNOWN_SERVICES) + ["tak-source-extensions.service"]
+        was_active = [name for name in set(service_names)
+                      if subprocess.run(["systemctl", "is-active", "--quiet", name], check=False).returncode == 0]
+        stopped = []
+        try:
+            for name in was_active:
+                result = subprocess.run(["systemctl", "stop", name], check=False)
+                if result.returncode:
+                    raise BackupError(f"Unable to stop {name}; restore not started.")
+                stopped.append(name)
+            result = restore_files(path, password, apply=True)
+            print(f"Restored {result['restored_files']} files. Rollback snapshot: {result['rollback_snapshot']}")
+            # Reconfigure nginx HTTPS using preserved CA/server credentials.
+            subprocess.run(["/usr/local/bin/tak-gateway-auth", "configure-nginx"], check=False)
+        finally:
+            for name in stopped:
+                subprocess.run(["systemctl", "start", name], check=False)
+            subprocess.run(["systemctl", "try-restart", "nginx.service"], check=False)
+        print("Restore complete. Validate Gateway services and connectivity.")
+        return 0
+    except (BackupError, ValueError, OSError) as exc:
+        print("Restore failed: " + str(exc), file=sys.stderr)
+        return 1
 
 
 def sanitize_text(text: str) -> str:
@@ -926,10 +1019,20 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--file", required=True)
     c.set_defaults(func=cert_import)
 
-    backup = sub.add_parser("backup", help="backup helpers")
+    backup = sub.add_parser("backup", help="portable encrypted backup and restore")
     backup_sub = backup.add_subparsers(dest="backup_cmd", required=True)
-    b = backup_sub.add_parser("create", help="create local config backup")
+    b = backup_sub.add_parser("create", help="encrypt all Gateway settings, secrets and persistent state")
+    b.add_argument("--output", help="destination .takgwb file (defaults to /var/lib/tak-gateway/backups)")
+    b.add_argument("--include-replay-history", action="store_true", help="include Replay recording archive (can be large)")
     b.set_defaults(func=backup_create)
+    b = backup_sub.add_parser("verify", help="verify backup encryption and every included file")
+    b.add_argument("archive")
+    b.set_defaults(func=backup_verify)
+    b = backup_sub.add_parser("restore", help="preview or restore saved settings and credentials")
+    b.add_argument("archive")
+    b.add_argument("--apply", action="store_true", help="confirm and perform offline application restore")
+    b.set_defaults(func=backup_restore)
+
 
     s = sub.add_parser("support-bundle", help="create sanitized support bundle")
     s.set_defaults(func=support_bundle)

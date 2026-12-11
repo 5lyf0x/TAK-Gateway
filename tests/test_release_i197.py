@@ -10,7 +10,7 @@ APP = ROOT / "app"
 
 def test_release_contract():
     assert (ROOT / "VERSION").read_text().strip() == "v1.1.0"
-    assert (ROOT / "ITERATION").read_text().strip() == "i211"
+    assert (ROOT / "ITERATION").read_text().strip() == "i215"
     readme = (ROOT / "README.md").read_text()
     manifest = (ROOT / "MANIFEST.md").read_text()
     changelog = (ROOT / "CHANGELOG.md").read_text()
@@ -31,24 +31,26 @@ def test_release_contract():
     source_unit = (ROOT / "systemd" / "tak-source-extensions.service").read_text()
 
     assert readme.startswith("# TAK Gateway v1.1.0")
-    assert "tak-gateway-v1.1.0-i211.zip" in readme
-    assert "tak-gateway-public-setup-v211" in readme
+    assert "tak-gateway-v1.1.0-i215.zip" in readme
+    assert "tak-gateway-public-setup-v215" in readme
     assert "Polygon Extent" in changelog
     assert "Full Original Shape" in changelog
     assert "nws-coverage-v12" in changelog
-    assert "Public Release - i211 Manifest" in manifest
+    assert "Public Release - i215 Manifest" in manifest
     assert "test_nws_gaussian_contours_i178.py" in manifest
     assert "test_nws_polygon_extent_i179.py" in manifest
     assert "test_release_i197.py" in manifest
-    assert changelog.startswith("## v1.1.0 i211")
+    assert "test_nhc_current_circle_i212.py" in manifest
+    assert "test_replay_daily_entries_i213.py" in manifest
+    assert changelog.startswith("## v1.1.0 i215")
     assert "## Features" in readme
     assert "## Integrations" in readme
     assert "## Security notes" in readme
     assert "## Install" in readme
     assert "certificate" in readme.lower()
     assert "Replay API" in readme
-    assert 'server_version = "tak-gateway-setup/20.0-i211"' in setup
-    assert "External Sources i211 coordinator starting" in external
+    assert 'server_version = "tak-gateway-setup/20.0-i215"' in setup
+    assert "External Sources i215 coordinator starting" in external
     assert 'NWS_COVERAGE_CACHE_VERSION = "nws-coverage-v12"' in external
     assert 'EXTSRC_NWS_ALERTS_POLYGON_EXTENT_MODE="clip-range"' in env_example
     assert 'name="EXTSRC_NWS_ALERTS_POLYGON_EXTENT_MODE"' in setup
@@ -288,6 +290,6 @@ def test_existing_safety_contracts_remain():
 if __name__ == "__main__":
     test_release_contract()
     test_existing_safety_contracts_remain()
-    print("TAK Gateway i211 release contract tests passed")
+    print("TAK Gateway i213 release contract tests passed")
     sys.stdout.flush()
     os._exit(0)

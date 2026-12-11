@@ -87,7 +87,7 @@ def _http_error_text(exc: urllib.error.HTTPError) -> str:
 
 
 def fetch_json(url: str, timeout: int, header_name: str = "", header_value: str = "") -> Any:
-    headers = {"User-Agent": "tak-gateway/i211", "Accept": "application/json"}
+    headers = {"User-Agent": "tak-gateway/i215", "Accept": "application/json"}
     if header_name and header_value:
         headers[header_name] = header_value
     req = urllib.request.Request(url, headers=headers)

@@ -311,7 +311,7 @@ def make_ots_observer_heartbeat() -> bytes:
         f'<event version="2.0" uid="TAKGATE-OTS-OBSERVER" type="t-x-c-t" how="m-g" time="{t}" start="{t}" stale="{stale}">'
         f'<point lat="0" lon="0" hae="0" ce="9999999" le="9999999"/>'
         f'<detail><contact callsign="TAKGATE-OTS-Observer"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" os="Linux" version="i211"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" os="Linux" version="i215"/>'
         f'<remarks>TAK Gateway OTS path observer heartbeat</remarks></detail></event>'
     )
     return cot.encode("utf-8") + b"\n"
@@ -583,7 +583,7 @@ def make_direct_feed_heartbeat() -> bytes:
         f'<point lat="0" lon="0" hae="0" ce="9999999" le="9999999"/>'
         f'<detail>'
         f'<contact callsign="TAKGATE-DirectFeed"/>'
-        f'<takv device="TAK Gateway" platform="TAK Gateway" os="Linux" version="i211"/>'
+        f'<takv device="TAK Gateway" platform="TAK Gateway" os="Linux" version="i215"/>'
         f'<remarks>TAK Gateway Direct Feed heartbeat</remarks>'
         f'</detail></event>'
     )
